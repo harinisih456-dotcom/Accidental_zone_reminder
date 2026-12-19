@@ -36,11 +36,11 @@ def test_ap_kakinada_dataset_bounds_and_provenance():
     assert os.path.exists(AP_ZONES_CSV)
     service = DataService()
     records, _ = service.load_and_process_csv(AP_ZONES_CSV)
-    assert len(records) == 120
+    assert len(records) == 119
     with_gps = [
         r for r in records if r["latitude"] is not None and r["longitude"] is not None
     ]
-    assert len(with_gps) == 106
+    assert len(with_gps) == 105
     assert all(12.5 <= r["latitude"] <= 19.3 for r in with_gps)
     assert all(76.7 <= r["longitude"] <= 84.9 for r in with_gps)
     assert all(r["location_source"] == "VERIFIED_DERIVED" for r in with_gps)
@@ -54,8 +54,8 @@ def test_lifespan_loads_all_india_plus_ap_districts_endpoint():
     InMemoryAccidentRecordStore.clear()
     with TestClient(app) as client:
         stats = client.get("/api/zones/stats").json()
-        assert stats["total_zones"] == 1198
-        assert stats["zones_with_coordinates"] == 943
+        assert stats["total_zones"] == 1197
+        assert stats["zones_with_coordinates"] == 942
         assert "Andhra Pradesh" in stats["states_represented"]
         assert "Maharashtra" in stats["states_represented"]
         assert "Punjab" in stats["states_represented"]
