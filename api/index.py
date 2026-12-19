@@ -17,14 +17,54 @@ from api.services.accident_record_service import (
 from api.services.data_service import DataService, InMemoryZoneStore
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def _load_fallback_zones_if_needed() -> None:
+    """Populate the in-memory zone store from official CSVs when Supabase is not configured."""
+    if is_supabase_configured() or InMemoryZoneStore.get_zones():
+        return
+
     data_raw_dir = os.path.join(
         os.path.dirname(os.path.dirname(__file__)),
         "data",
         "raw",
     )
+    official_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)),
+        "data",
+        "official",
+    )
+    all_india_csv = os.path.join(official_dir, "all_india_accident_zones.csv")
+    ap_official_csv = os.path.join(official_dir, "andhra_pradesh_accident_zones.csv")
+    multi_state_csv = os.path.join(official_dir, "india_official_black_spots.csv")
+    if os.path.exists(all_india_csv):
+        zones_csv = all_india_csv
+    elif os.path.exists(ap_official_csv):
+        zones_csv = ap_official_csv
+    elif os.path.exists(multi_state_csv):
+        zones_csv = multi_state_csv
+    else:
+        zones_csv = os.path.join(data_raw_dir, "accident_zones_2024_normalized.csv")
 
+    if os.path.exists(zones_csv):
+        try:
+            service = DataService()
+            records, issues = service.load_and_process_csv(zones_csv)
+            InMemoryZoneStore.upsert_zones(records)
+            print(
+                f"[Data Module] Loaded {len(records)} official accident-zone "
+                f"records from {os.path.basename(zones_csv)}."
+            )
+            if issues:
+                print(
+                    f"[Data Module] Zone validation issues found: {len(issues)}"
+                )
+        except Exception as e:
+            print(f"[Warning] Could not load accident-zone data: {e}")
+    else:
+        print(f"[Warning] Official dataset not found: {zones_csv}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     if is_supabase_configured():
         print("[Storage] Supabase configured — serving persistent database tables.")
     else:
@@ -32,43 +72,7 @@ async def lifespan(app: FastAPI):
             "[Storage] WARNING: Supabase credentials not configured. "
             "Using temporary IN_MEMORY_FALLBACK store (data resets on restart)."
         )
-
-        # 1. Load unified All-India + Andhra Pradesh & Kakinada verified black-spot dataset first
-        # (falls back to AP-only or MH/PB CSVs if unified file is absent).
-        if not InMemoryZoneStore.get_zones():
-            official_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "data",
-                "official",
-            )
-            all_india_csv = os.path.join(official_dir, "all_india_accident_zones.csv")
-            ap_official_csv = os.path.join(official_dir, "andhra_pradesh_accident_zones.csv")
-            multi_state_csv = os.path.join(official_dir, "india_official_black_spots.csv")
-            if os.path.exists(all_india_csv):
-                zones_csv = all_india_csv
-            elif os.path.exists(ap_official_csv):
-                zones_csv = ap_official_csv
-            elif os.path.exists(multi_state_csv):
-                zones_csv = multi_state_csv
-            else:
-                zones_csv = os.path.join(data_raw_dir, "accident_zones_2024_normalized.csv")
-            if os.path.exists(zones_csv):
-                try:
-                    service = DataService()
-                    records, issues = service.load_and_process_csv(zones_csv)
-                    InMemoryZoneStore.upsert_zones(records)
-                    print(
-                        f"[Data Module] Loaded {len(records)} official accident-zone "
-                        f"records from {os.path.basename(zones_csv)}."
-                    )
-                    if issues:
-                        print(
-                            f"[Data Module] Zone validation issues found: {len(issues)}"
-                        )
-                except Exception as e:
-                    print(f"[Warning] Could not load accident-zone data: {e}")
-            else:
-                print(f"[Warning] Official dataset not found: {zones_csv}")
+        _load_fallback_zones_if_needed()
 
     yield
 
@@ -164,3 +168,7 @@ def health():
 @app.get("/api/health")
 def api_health():
     return _health_payload()
+
+
+# Also populate store on module import so serverless runtimes that bypass lifespan still serve real data
+_load_fallback_zones_if_needed()
