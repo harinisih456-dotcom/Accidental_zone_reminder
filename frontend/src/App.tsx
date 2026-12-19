@@ -2438,7 +2438,7 @@ const loadAnalysisData = async () => {
 
   return (
     <div className="min-h-screen bg-canvas text-on-surface">
-      <header className="bg-surface border-b border-border sticky top-0 z-40">
+      <header className="bg-surface border-b border-border sticky top-0 z-[1100]">
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6">
           <div className="h-16 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
@@ -2625,7 +2625,7 @@ const loadAnalysisData = async () => {
           </div>
         </aside>
 
-        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-white border-t border-slate-200 overflow-x-auto">
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-[1200] bg-white border-t border-slate-200 overflow-x-auto">
           <div className="flex min-w-max p-2 gap-1">
             {navigation
               .slice(0, 5)

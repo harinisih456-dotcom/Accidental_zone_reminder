@@ -5,8 +5,10 @@ import {
   Marker,
   Popup,
   Circle,
+  CircleMarker,
   Polyline,
   Tooltip,
+  ZoomControl,
   useMap,
   useMapEvents,
 } from "react-leaflet";
@@ -325,33 +327,6 @@ const createDistrictDotIcon = (d: APDistrictBlackSpot, isKakinada: boolean) =>
     iconSize: [84, 18],
     iconAnchor: [42, 9],
   });
-
-const regularOfficialIcon = (isKakinada: boolean, isSelected: boolean, dimmedByRoute: boolean) => {
-  const dot = isSelected ? 22 : dimmedByRoute ? 8 : isKakinada ? 15 : 12;
-  const hit = 28;
-  const bg = isKakinada ? "#E11D48" : "#DC2626";
-  const border = isSelected ? "#1A73E8" : isKakinada ? "#FEF08A" : "#FFFFFF";
-  const opacity = isSelected ? 1 : dimmedByRoute ? 0.38 : 1;
-  const shadow = isSelected
-    ? "0 0 0 6px rgba(26,115,232,0.38), 0 3px 10px rgba(0,0,0,0.42)"
-    : isKakinada
-      ? "0 0 0 3px rgba(225,29,72,0.3), 0 1px 4px rgba(0,0,0,0.35)"
-      : "0 0 0 2px rgba(220,38,38,0.22), 0 1px 3px rgba(0,0,0,0.3)";
-  return L.divIcon({
-    className: "",
-    html: `
-      <div style="width:${hit}px;height:${hit}px;display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:${opacity};">
-        <div style="
-          width:${dot}px;height:${dot}px;border-radius:50%;
-          background:${bg};border:${isSelected ? 3.5 : 2}px solid ${border};
-          box-shadow:${shadow};
-        "></div>
-      </div>
-    `,
-    iconSize: [hit, hit],
-    iconAnchor: [hit / 2, hit / 2],
-  });
-};
 
 const currentGpsIcon = L.divIcon({
   className: "",
@@ -1444,7 +1419,7 @@ export default function AccidentMap({
           </div>
 
           {/* Interactive Map Container with Google Maps-Style Navigation HUD Overlays */}
-          <div className="relative bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
+          <div className="map-shell bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
             {/* Top Google Maps Green Turn-by-Turn Banner */}
             {routeData && activeNavStep && (
               <div className="absolute top-3 left-3 right-3 z-[1000] pointer-events-none flex flex-col gap-2 max-w-xl mx-auto">
@@ -1561,6 +1536,29 @@ export default function AccidentMap({
                 {pickMode === "start" ? "Start Point (A)" : "Destination (B)"}
               </div>
             )}
+
+            {/* Google Maps-style floating My Location / Fit India buttons above Zoom Control */}
+            <div className="absolute bottom-[112px] right-[10px] z-[900] flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={handleUseMyLocation}
+                disabled={locatingGps}
+                title="Go to my current location"
+                aria-label="Go to my current location"
+                className="w-9 h-9 rounded-xl bg-white border border-slate-200 shadow-md flex items-center justify-center text-slate-700 hover:bg-slate-50 hover:text-primary transition disabled:opacity-60"
+              >
+                {locatingGps ? <Loader2 className="w-4 h-4 animate-spin" /> : <LocateFixed className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setFocusTarget({ coord: [22.0, 79.0], zoom: 5 })}
+                title="Reset view to All India"
+                aria-label="Reset view to All India"
+                className="w-9 h-9 rounded-xl bg-white border border-slate-200 shadow-md flex items-center justify-center text-[11px] font-extrabold text-slate-700 hover:bg-slate-50 hover:text-primary transition"
+              >
+                IN
+              </button>
+            </div>
 
             {/* Instant In-Map Floating Spot Details Overlay (opens right inside the visible map when ANY red spot is clicked) */}
             {selectedSpot && (
@@ -1697,18 +1695,24 @@ export default function AccidentMap({
               zoom={8}
               minZoom={4}
               maxZoom={19}
-              maxBounds={[
-                [0.0, 58.0],
-                [42.0, 106.0],
-              ]}
-              maxBoundsViscosity={0.2}
+              zoomSnap={0.5}
+              zoomDelta={0.5}
+              preferCanvas={true}
+              zoomControl={false}
+              worldCopyJump={true}
               dragging={true}
+              inertia={true}
+              inertiaDeceleration={2600}
+              inertiaMaxSpeed={1800}
               scrollWheelZoom={true}
+              wheelDebounceTime={30}
+              wheelPxPerZoomLevel={100}
               doubleClickZoom={true}
               touchZoom={true}
               boxZoom={true}
-              style={{ height: "min(640px, 72vh)", width: "100%" }}
+              style={{ height: "min(640px, 75vh)", width: "100%" }}
             >
+              <ZoomControl position="bottomright" />
               <TileLayer
                 attribution="&copy; OpenStreetMap contributors"
                 url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -2025,7 +2029,8 @@ export default function AccidentMap({
                 );
               })}
 
-              {/* All Mapped India + AP/Kakinada Spots (easy-click 26px hit target) */}
+              {/* All Mapped India + AP/Kakinada Spots — GPU-accelerated Canvas CircleMarkers
+                  for silky 60fps Google Maps-style panning & zooming across 940+ pins */}
               {showAllSpots &&
                 mappedZones.map((zone) => {
                   const isKakinada = zone.district === "Kakinada";
@@ -2034,12 +2039,21 @@ export default function AccidentMap({
                     selectedSpot !== null &&
                     String(selectedSpot.id || selectedSpot.black_spot_code) === zKey;
                   const dimmedByRoute = Boolean(routeData && routeData.nearby_count > 0 && !isSelected);
+                  const radius = isSelected ? 11 : dimmedByRoute ? 4.5 : isKakinada ? 8 : 6;
+                  const fillColor = isKakinada ? "#E11D48" : "#DC2626";
+                  const strokeColor = isSelected ? "#1A73E8" : isKakinada ? "#FEF08A" : "#FFFFFF";
                   return (
-                    <Marker
+                    <CircleMarker
                       key={`spot-${zKey}`}
-                      position={[Number(zone.latitude), Number(zone.longitude)]}
-                      icon={regularOfficialIcon(isKakinada, isSelected, dimmedByRoute)}
-                      zIndexOffset={isSelected ? 950 : isKakinada ? 460 : 320}
+                      center={[Number(zone.latitude), Number(zone.longitude)]}
+                      radius={radius}
+                      pathOptions={{
+                        color: strokeColor,
+                        weight: isSelected ? 3.5 : isKakinada ? 2.2 : 1.8,
+                        fillColor,
+                        fillOpacity: isSelected ? 1 : dimmedByRoute ? 0.35 : 0.92,
+                        opacity: isSelected ? 1 : dimmedByRoute ? 0.45 : 1,
+                      }}
                       eventHandlers={{
                         click: (e) => {
                           L.DomEvent.stopPropagation(e);
@@ -2048,57 +2062,10 @@ export default function AccidentMap({
                         },
                       }}
                     >
-                      <Tooltip direction="top" offset={[0, -8]} opacity={0.95} interactive={false}>
+                      <Tooltip direction="top" offset={[0, -6]} opacity={0.95} interactive={false}>
                         {zone.name} · {zone.district}
                       </Tooltip>
-                      <Popup>
-                        <div className="text-xs space-y-1.5 min-w-[230px]">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                              zone.source === "NHAI_AWARDED_BLACKSPOT_PDF_2025_2026"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : zone.source === "MORTH_ANDHRA_PRADESH_BLACK_SPOTS_PDF"
-                                  ? "bg-amber-100 text-amber-800"
-                                  : isKakinada
-                                    ? "bg-rose-100 text-rose-800"
-                                    : "bg-red-100 text-red-800"
-                            }`}
-                          >
-                            {getSourceShortLabel(zone.source, zone.source_url)}
-                          </span>
-                          <h4 className="font-bold text-sm text-red-700">{zone.name}</h4>
-                          <p>
-                            <strong>Location:</strong> {zone.district}, {zone.state}
-                          </p>
-                          {(zone.highway || zone.road_type) && (
-                            <p>
-                              <strong>Road:</strong> {zone.highway || zone.road_type}
-                            </p>
-                          )}
-                          {formatCounts(zone.accident_count, zone.fatalities) && (
-                            <p>
-                              <strong>Recorded:</strong>{" "}
-                              {formatCounts(zone.accident_count, zone.fatalities)}
-                            </p>
-                          )}
-                          {zone.black_spot_code && (
-                            <p>
-                              <strong>ID:</strong> <span className="font-mono">{zone.black_spot_code}</span>
-                            </p>
-                          )}
-                          {zone.source_url && (
-                            <a
-                              href={zone.source_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-block font-semibold text-primary hover:underline pt-0.5"
-                            >
-                              Open {getSourceShortLabel(zone.source, zone.source_url)} ↗
-                            </a>
-                          )}
-                        </div>
-                      </Popup>
-                    </Marker>
+                    </CircleMarker>
                   );
                 })}
             </MapContainer>
