@@ -374,15 +374,45 @@ interface FocusTarget {
 function MapViewportManager({
   routeGeometry,
   focusTarget,
-  followTarget,
-  isSimulating,
+  onFocusApplied,
+  followLat,
+  followLon,
+  isFollowing,
+  onUserDrag,
 }: {
   routeGeometry: [number, number][] | null;
   focusTarget: FocusTarget | null;
-  followTarget: [number, number] | null;
-  isSimulating: boolean;
+  onFocusApplied: () => void;
+  followLat: number | null;
+  followLon: number | null;
+  isFollowing: boolean;
+  onUserDrag: () => void;
 }) {
   const map = useMap();
+  const lastPanRef = useRef<[number, number] | null>(null);
+  const onFocusAppliedRef = useRef(onFocusApplied);
+  const onUserDragRef = useRef(onUserDrag);
+  onFocusAppliedRef.current = onFocusApplied;
+  onUserDragRef.current = onUserDrag;
+
+  // Ensure Leaflet always knows its live container size & release follow on user drag
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      map.invalidateSize();
+    }, 100);
+    const handleDragStart = () => {
+      lastPanRef.current = null;
+      onUserDragRef.current();
+    };
+    const handleResize = () => map.invalidateSize();
+    map.on("dragstart", handleDragStart);
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.clearTimeout(timer);
+      map.off("dragstart", handleDragStart);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, [map]);
 
   useEffect(() => {
     if (routeGeometry && routeGeometry.length >= 2) {
@@ -394,14 +424,21 @@ function MapViewportManager({
   useEffect(() => {
     if (focusTarget) {
       map.setView(focusTarget.coord, focusTarget.zoom ?? 14, { animate: true });
+      onFocusAppliedRef.current();
     }
   }, [focusTarget, map]);
 
   useEffect(() => {
-    if (isSimulating && followTarget) {
-      map.panTo(followTarget, { animate: true, duration: 0.3 });
+    if (!isFollowing || followLat === null || followLon === null) return;
+    if (
+      lastPanRef.current &&
+      haversineMeters(lastPanRef.current[0], lastPanRef.current[1], followLat, followLon) < 15
+    ) {
+      return;
     }
-  }, [isSimulating, followTarget, map]);
+    lastPanRef.current = [followLat, followLon];
+    map.panTo([followLat, followLon], { animate: true, duration: 0.3 });
+  }, [isFollowing, followLat, followLon, map]);
 
   return null;
 }
@@ -1527,7 +1564,12 @@ export default function AccidentMap({
 
             {/* Instant In-Map Floating Spot Details Overlay (opens right inside the visible map when ANY red spot is clicked) */}
             {selectedSpot && (
-              <div className="absolute bottom-3 left-3 z-[1000] w-[min(360px,calc(100%-24px))] bg-surface/95 backdrop-blur-md rounded-xl border border-border shadow-2xl overflow-hidden">
+              <div
+                onWheel={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="absolute bottom-3 left-3 z-[1000] w-[min(360px,calc(100%-24px))] bg-surface/95 backdrop-blur-md rounded-xl border border-border shadow-2xl overflow-hidden"
+              >
                 <div className="bg-surface-low border-b border-border px-3.5 py-2.5 flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1">
@@ -1653,14 +1695,19 @@ export default function AccidentMap({
             <MapContainer
               center={[16.95, 82.0]}
               zoom={8}
-              minZoom={5}
+              minZoom={4}
+              maxZoom={19}
               maxBounds={[
-                [5.5, 66.5],
-                [38.0, 98.5],
+                [0.0, 58.0],
+                [42.0, 106.0],
               ]}
-              maxBoundsViscosity={0.7}
+              maxBoundsViscosity={0.2}
+              dragging={true}
               scrollWheelZoom={true}
-              style={{ height: "640px", width: "100%" }}
+              doubleClickZoom={true}
+              touchZoom={true}
+              boxZoom={true}
+              style={{ height: "min(640px, 72vh)", width: "100%" }}
             >
               <TileLayer
                 attribution="&copy; OpenStreetMap contributors"
@@ -1670,17 +1717,29 @@ export default function AccidentMap({
               <MapViewportManager
                 routeGeometry={routeData?.geometry || null}
                 focusTarget={focusTarget}
-                followTarget={
+                onFocusApplied={() => setFocusTarget(null)}
+                followLat={
                   simPlaying && followCamera && simVehicle
-                    ? [simVehicle.latitude, simVehicle.longitude]
+                    ? simVehicle.latitude
                     : isTrackingGps && followLiveGps && currentLocation && !currentLocation.isDemo
-                      ? [currentLocation.latitude, currentLocation.longitude]
+                      ? currentLocation.latitude
                       : null
                 }
-                isSimulating={Boolean(
+                followLon={
+                  simPlaying && followCamera && simVehicle
+                    ? simVehicle.longitude
+                    : isTrackingGps && followLiveGps && currentLocation && !currentLocation.isDemo
+                      ? currentLocation.longitude
+                      : null
+                }
+                isFollowing={Boolean(
                   (simPlaying && followCamera) ||
                     (isTrackingGps && followLiveGps && currentLocation && !currentLocation.isDemo)
                 )}
+                onUserDrag={() => {
+                  if (followLiveGps) setFollowLiveGps(false);
+                  if (simPlaying && followCamera) setFollowCamera(false);
+                }}
               />
 
               <MapClickPicker pickMode={pickMode} onPickPoint={handleMapPick} />
