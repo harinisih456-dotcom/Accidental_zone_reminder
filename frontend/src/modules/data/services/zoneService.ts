@@ -9,6 +9,38 @@
 import { apiUrl } from '../../../config/api';
 import { AccidentZone, ZoneListResponse, ZoneQueryParams, ZoneStats } from '../types/zone';
 
+export interface MorthSummaryResponse {
+  records: AccidentZone[];
+  total: number;
+  source: string;
+}
+
+export interface APDistrictBlackSpot {
+  district: string;
+  state: string;
+  highways: string;
+  blackspots_count: number;
+  short_term_completed: number;
+  long_term_completed: number;
+  latitude: number | null;
+  longitude: number | null;
+  source: string;
+  source_url: string;
+  source_date: string;
+}
+
+export interface APDistrictsResponse {
+  districts: APDistrictBlackSpot[];
+  total_districts: number;
+  total_blackspots: number;
+  total_short_term_completed: number;
+  total_long_term_completed: number;
+  kakinada_count: number;
+  source: string;
+  source_url: string;
+  source_date: string;
+}
+
 export interface DemoZone {
   id: string;
   name: string;
@@ -29,7 +61,34 @@ export interface DemoZoneListResponse {
   zones: DemoZone[];
 }
 
+export interface HealthResponse {
+  status: string;
+  service: string;
+  storage_mode: string;
+  persistent: boolean;
+  fallback_zone_count: number;
+  fallback_accident_record_count: number;
+}
+
 export const zoneService = {
+  /**
+   * Checks live backend health and storage mode.
+   */
+  async fetchHealth(): Promise<HealthResponse> {
+    const url = apiUrl('/api/health');
+    const response = await fetch(url, {
+      headers: {
+        'Accept': 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Health check failed (${response.status})`);
+    }
+
+    return response.json();
+  },
+
   /**
    * Retrieves active accident black-spot zones with optional filters.
    */
@@ -70,10 +129,10 @@ export const zoneService = {
   },
 
   /**
-   * Retrieves simulated Demo GPS zones for proximity alert demonstration.
+   * Retrieves all 26 Andhra Pradesh districts with official NH black-spot totals (RS UQ 2034, Aug 2025).
    */
-  async fetchDemoZones(): Promise<DemoZoneListResponse> {
-    const url = apiUrl('/api/demo-zones');
+  async fetchAPDistricts(): Promise<APDistrictsResponse> {
+    const url = apiUrl('/api/zones/ap-districts');
     const response = await fetch(url, {
       headers: {
         'Accept': 'application/json',
@@ -81,7 +140,27 @@ export const zoneService = {
     });
 
     if (!response.ok) {
-      throw new Error(`Demo GPS API returned ${response.status}`);
+      const errorText = await response.text();
+      throw new Error(`Failed to fetch AP district black spots (${response.status}): ${errorText}`);
+    }
+
+    return response.json();
+  },
+
+  /**
+   * Retrieves MoRTH 2024 macro state/city summary statistics (separate from GPS black spots).
+   */
+  async fetchMorthSummary(): Promise<MorthSummaryResponse> {
+    const url = apiUrl('/api/zones/morth-2024-summary');
+    const response = await fetch(url, {
+      headers: {
+        'Accept': 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Failed to fetch MoRTH 2024 summary (${response.status}): ${errorText}`);
     }
 
     return response.json();

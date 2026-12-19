@@ -6,6 +6,7 @@ and record preparation for database storage.
 
 import math
 import os
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -220,10 +221,15 @@ class DataService:
                 })
             working_df = working_df.drop(index=dup_indices)
 
-        # Check secondary duplicates on (name, state, district, highway)
-        dup_names = working_df.duplicated(subset=["name", "state", "district", "highway"], keep="first")
+        # Check secondary duplicates on (name, state, district, highway) ONLY when
+        # black_spot_code is absent, so distinct official black-spot IDs sharing a
+        # location label (e.g., PB-SBS-1618-003 vs PB-SBS-1618-004 ~370 m apart) are preserved.
+        uncoded_mask = working_df["black_spot_code"].isna()
+        dup_names = working_df[uncoded_mask].duplicated(
+            subset=["name", "state", "district", "highway"], keep="first"
+        )
         if dup_names.any():
-            dup_indices = working_df[dup_names].index
+            dup_indices = working_df[uncoded_mask][dup_names].index
             for dup_idx in dup_indices:
                 name_val = working_df.loc[dup_idx, "name"]
                 validation_issues.append({
@@ -307,6 +313,23 @@ class DataService:
 
         working_df["is_active"] = working_df["is_active"].apply(sanitize_bool)
 
+        # 7b. Validate ISO date fields (YYYY-MM-DD) for PostgreSQL DATE compatibility
+        iso_date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        for date_col in ("source_date", "data_period_start", "data_period_end"):
+            for row_idx in working_df.index:
+                val = working_df.loc[row_idx, date_col]
+                if pd.notna(val) and not iso_date_re.match(str(val)):
+                    validation_issues.append({
+                        "row": int(row_idx) + 2,
+                        "field": date_col,
+                        "type": "INVALID_DATE_FORMAT",
+                        "message": (
+                            f"Row {int(row_idx) + 2}: '{date_col}' value '{val}' is not "
+                            f"YYYY-MM-DD. Reset to NULL instead of fabricating a calendar date."
+                        ),
+                    })
+                    working_df.loc[row_idx, date_col] = None
+
         # 8. Convert to list of sanitized dictionaries (replace np.nan with None)
         clean_records: List[Dict[str, Any]] = []
         for _, row in working_df.iterrows():
@@ -315,21 +338,21 @@ class DataService:
                 "name": row["name"],
                 "state": row["state"],
                 "district": row["district"],
-                "highway": row["highway"],
-                "road_type": row["road_type"],
-                "black_spot_code": row["black_spot_code"],
+                "highway": str(row["highway"]) if pd.notna(row["highway"]) else None,
+                "road_type": str(row["road_type"]) if pd.notna(row["road_type"]) else None,
+                "black_spot_code": str(row["black_spot_code"]) if pd.notna(row["black_spot_code"]) else None,
                 "latitude": float(row["latitude"]) if pd.notna(row["latitude"]) else None,
                 "longitude": float(row["longitude"]) if pd.notna(row["longitude"]) else None,
                 "accident_count": int(row["accident_count"]) if pd.notna(row["accident_count"]) else None,
                 "fatalities": int(row["fatalities"]) if pd.notna(row["fatalities"]) else None,
-                "severity": row["severity"],
-                "official_priority": row["official_priority"],
+                "severity": str(row["severity"]) if pd.notna(row["severity"]) else None,
+                "official_priority": str(row["official_priority"]) if pd.notna(row["official_priority"]) else None,
                 "warning_radius": int(row["warning_radius"]),
-                "source": row["source"],
-                "source_url": row["source_url"],
-                "source_date": row["source_date"],
-                "data_period_start": row["data_period_start"],
-                "data_period_end": row["data_period_end"],
+                "source": str(row["source"]) if pd.notna(row["source"]) else "",
+                "source_url": str(row["source_url"]) if pd.notna(row["source_url"]) else None,
+                "source_date": row["source_date"] if pd.notna(row["source_date"]) else None,
+                "data_period_start": row["data_period_start"] if pd.notna(row["data_period_start"]) else None,
+                "data_period_end": row["data_period_end"] if pd.notna(row["data_period_end"]) else None,
                 "location_source": row["location_source"],
                 "location_accuracy": row["location_accuracy"],
                 "is_active": row["is_active"],

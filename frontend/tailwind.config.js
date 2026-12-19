@@ -7,22 +7,46 @@ export default {
   theme: {
     extend: {
       colors: {
-        // ── DAE Palette ──────────────────────────────────────
-        cream:  '#F5EFE0',   // light background / surface
-        olive: {
-          DEFAULT: '#4A5C2A',
-          light:   '#5E7335',
-          dark:    '#364320',
-        },
-        amber: {
-          DEFAULT: '#C88A2A',
-          light:   '#D9A04A',
-          dark:    '#9E6B1A',
-        },
-        sand:   '#D4C9A8',   // muted / neutral
+        primary: '#1A73E8',
+        'on-primary': '#FFFFFF',
+        'primary-container': '#EFF6FF',
+        'on-primary-container': '#1D4ED8',
+        'route-core': '#4285F4',
+        'route-casing': '#1967D2',
+        safe: '#0B8043',
+        'on-safe': '#FFFFFF',
+        'hud-green': '#0F9D58',
+        'safe-bright': '#16A34A',
+        'safe-container': '#ECFDF5',
+        'on-safe-container': '#065F46',
+        caution: '#F59E0B',
+        'on-caution': '#0F172A',
+        'caution-container': '#FFFBEB',
+        'on-caution-container': '#92400E',
+        danger: '#DC2626',
+        'on-danger': '#FFFFFF',
+        'kakinada-focus': '#E11D48',
+        'pin-red': '#EA4335',
+        'danger-container': '#FEF2F2',
+        'on-danger-container': '#991B1B',
+        canvas: '#F1F5F9',
+        'surface-low': '#F8FAFC',
+        surface: '#FFFFFF',
+        'on-surface': '#0F172A',
+        'on-surface-secondary': '#475569',
+        'on-surface-muted': '#64748B',
+        border: '#E2E8F0',
+        'border-strong': '#CBD5E1',
+        'hero-surface': '#0F172A',
+        'on-hero-surface': '#F8FAFC',
+      },
+      fontFamily: {
+        sans: ['"Inter"', 'system-ui', '-apple-system', 'sans-serif'],
+        body: ['"Inter"', 'system-ui', '-apple-system', 'sans-serif'],
+        display: ['"Inter"', 'system-ui', '-apple-system', 'sans-serif'],
+        mono: ['"Source Code Pro"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
     },
   },
   plugins: [],
-}
-
+};

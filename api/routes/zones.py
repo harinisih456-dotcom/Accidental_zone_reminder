@@ -1,5 +1,7 @@
 """FastAPI router for accident zone queries and summary statistics."""
 
+import csv
+import os
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -13,7 +15,7 @@ from api.schemas.zone import (
     ZoneListResponse,
     ZoneStatsResponse,
 )
-from api.services.data_service import InMemoryZoneStore
+from api.services.data_service import DataService, InMemoryZoneStore
 
 
 router = APIRouter(
@@ -190,7 +192,7 @@ async def list_zones(
     limit: int = Query(
         100,
         ge=1,
-        le=500,
+        le=2000,
         description="Maximum records to return",
     ),
     offset: int = Query(
@@ -333,6 +335,106 @@ async def get_zone_stats():
                 f"Failed to compute statistics: {str(exc)}"
             ),
         ) from exc
+
+
+_morth_summary_cache: Optional[List[dict]] = None
+
+
+@router.get(
+    "/morth-2024-summary",
+    summary="MoRTH 2024 macro state & city accident summary",
+    description=(
+        "Returns the 74 macro-level state National Highway and Million-Plus City "
+        "summary rows from MoRTH Road Accidents in India 2024 (separate from point-level GPS black spots)."
+    ),
+)
+async def get_morth_2024_summary():
+    global _morth_summary_cache
+    if _morth_summary_cache is None:
+        csv_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            "data",
+            "raw",
+            "accident_zones_2024_normalized.csv",
+        )
+        if not os.path.exists(csv_path):
+            return {"records": [], "total": 0}
+        service = DataService()
+        records, _ = service.load_and_process_csv(csv_path)
+        _morth_summary_cache = records
+    return {
+        "records": _morth_summary_cache,
+        "total": len(_morth_summary_cache),
+        "source": "Road Accidents in India 2024 (MoRTH TRW)",
+    }
+
+
+_ap_districts_cache: Optional[List[dict]] = None
+
+
+@router.get(
+    "/ap-districts",
+    summary="Andhra Pradesh 26-district NH black-spot counts (Rajya Sabha UQ 2034, Aug 2025)",
+    description=(
+        "Returns all 26 districts of Andhra Pradesh with passing National Highways, "
+        "official black-spot counts, short-term and long-term rectification totals from "
+        "MoRTH reply to Rajya Sabha Unstarred Question No. 2034 (06/08/2025)."
+    ),
+)
+async def get_ap_districts():
+    global _ap_districts_cache
+    if _ap_districts_cache is None:
+        csv_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            "data",
+            "official",
+            "andhra_pradesh_district_blackspots_2025.csv",
+        )
+        if not os.path.exists(csv_path):
+            return {
+                "districts": [],
+                "total_districts": 0,
+                "total_blackspots": 0,
+                "total_short_term_completed": 0,
+                "total_long_term_completed": 0,
+                "kakinada_count": 0,
+                "source": "RAJYA_SABHA_UQ_2034_MORTH_2025",
+            }
+        rows: List[dict] = []
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                lat_raw = (r.get("latitude") or "").strip()
+                lon_raw = (r.get("longitude") or "").strip()
+                rows.append({
+                    "district": r["district"],
+                    "state": r["state"],
+                    "highways": r["highways"],
+                    "blackspots_count": int(r["blackspots_count"]),
+                    "short_term_completed": int(r["short_term_completed"]),
+                    "long_term_completed": int(r["long_term_completed"]),
+                    "latitude": float(lat_raw) if lat_raw else None,
+                    "longitude": float(lon_raw) if lon_raw else None,
+                    "source": r["source"],
+                    "source_url": r["source_url"],
+                    "source_date": r["source_date"],
+                })
+        rows.sort(key=lambda x: x["blackspots_count"], reverse=True)
+        _ap_districts_cache = rows
+
+    kakinada = next(
+        (d for d in _ap_districts_cache if d["district"].lower() == "kakinada"), None
+    )
+    return {
+        "districts": _ap_districts_cache,
+        "total_districts": len(_ap_districts_cache),
+        "total_blackspots": sum(d["blackspots_count"] for d in _ap_districts_cache),
+        "total_short_term_completed": sum(d["short_term_completed"] for d in _ap_districts_cache),
+        "total_long_term_completed": sum(d["long_term_completed"] for d in _ap_districts_cache),
+        "kakinada_count": kakinada["blackspots_count"] if kakinada else 0,
+        "source": "RAJYA_SABHA_UQ_2034_MORTH_2025",
+        "source_url": "https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars",
+        "source_date": "2025-08-06",
+    }
 
 
 @router.get(

@@ -1,247 +1,217 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  Volume2,
+  VolumeX,
+  LocateFixed,
+  Square,
+  BellRing,
+  Navigation,
+  Gauge,
+} from "lucide-react";
 
 export interface LocationData {
-    latitude: number;
-    longitude: number;
-    accuracy: number;
+  latitude: number;
+  longitude: number;
+  accuracy: number;
+  speedKmh?: number | null;
+  heading?: number | null;
+  timestamp?: number;
+  isDemo?: boolean;
 }
 
 interface LocationTrackerProps {
-    onLocationChange?: (location: LocationData | null) => void;
+  currentLocation: LocationData | null;
+  isTracking: boolean;
+  error: string | null;
+  voiceMuted: boolean;
+  voiceStatus?: string | null;
+  warningRadiusM: number;
+  cautionRadiusM: number;
+  onStartTracking: () => void;
+  onStopTracking: () => void;
+  onToggleMute: () => void;
+  onTestVoice: () => void;
+  onChangeAlertRadii: (warningM: number, cautionM: number) => void;
+  onOpenRouteSimulator?: () => void;
 }
 
 export default function LocationTracker({
-    onLocationChange,
+  currentLocation,
+  isTracking,
+  error,
+  voiceMuted,
+  voiceStatus,
+  warningRadiusM,
+  cautionRadiusM,
+  onStartTracking,
+  onStopTracking,
+  onToggleMute,
+  onTestVoice,
+  onChangeAlertRadii,
+  onOpenRouteSimulator,
 }: LocationTrackerProps) {
-    const [location, setLocation] = useState<LocationData | null>(null);
-    const [tracking, setTracking] = useState(false);
-    const [demoMode, setDemoMode] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-
-    const watchId = useRef<number | null>(null);
-    const demoTimer = useRef<number | null>(null);
-
-    const updateLocation = (newLocation: LocationData) => {
-        setLocation(newLocation);
-        onLocationChange?.(newLocation);
-    };
-
-    const startTracking = () => {
-        setError(null);
-        setDemoMode(false);
-
-        if (!navigator.geolocation) {
-            setError("Geolocation is not supported by this browser.");
-            return;
-        }
-
-        const id = navigator.geolocation.watchPosition(
-            (position) => {
-                updateLocation({
-                    latitude: position.coords.latitude,
-                    longitude: position.coords.longitude,
-                    accuracy: position.coords.accuracy,
-                });
-
-                setError(null);
-            },
-            (err) => {
-                switch (err.code) {
-                    case err.PERMISSION_DENIED:
-                        setError("Location permission was denied.");
-                        break;
-
-                    case err.POSITION_UNAVAILABLE:
-                        setError("Location information is unavailable.");
-                        break;
-
-                    case err.TIMEOUT:
-                        setError("Location request timed out.");
-                        break;
-
-                    default:
-                        setError("Unable to get your location.");
-                }
-
-                setTracking(false);
-            },
-            {
-                enableHighAccuracy: true,
-                maximumAge: 5000,
-                timeout: 10000,
-            }
-        );
-
-        watchId.current = id;
-        setTracking(true);
-    };
-
-    const startDemoRide = () => {
-        setError(null);
-
-        stopTracking();
-
-        setDemoMode(true);
-        setTracking(true);
-
-        /*
-         * DEMO ROUTE
-         * Starts approximately 1.5 km from Rajiv Chowk Demo Zone
-         * and moves toward it automatically.
-         *
-         * These coordinates are DEMO ONLY.
-         */
-
-        const startLatitude = 28.4730;
-        const targetLatitude = 28.4595;
-        const longitude = 77.0266;
-
-        let step = 0;
-        const totalSteps = 30;
-
-        const runDemoStep = () => {
-            const progress = Math.min(step / totalSteps, 1);
-
-            const latitude =
-                startLatitude +
-                (targetLatitude - startLatitude) * progress;
-
-            updateLocation({
-                latitude,
-                longitude,
-                accuracy: 10,
-            });
-
-            step++;
-
-            if (step > totalSteps) {
-                if (demoTimer.current !== null) {
-                    window.clearInterval(demoTimer.current);
-                    demoTimer.current = null;
-                }
-
-                return;
-            }
-        };
-
-        runDemoStep();
-
-        demoTimer.current = window.setInterval(
-            runDemoStep,
-            1000
-        );
-    };
-
-    const stopTracking = () => {
-        if (watchId.current !== null) {
-            navigator.geolocation.clearWatch(watchId.current);
-            watchId.current = null;
-        }
-
-        if (demoTimer.current !== null) {
-            window.clearInterval(demoTimer.current);
-            demoTimer.current = null;
-        }
-
-        setTracking(false);
-        setDemoMode(false);
-    };
-
-    useEffect(() => {
-        return () => {
-            if (watchId.current !== null) {
-                navigator.geolocation.clearWatch(watchId.current);
-            }
-
-            if (demoTimer.current !== null) {
-                window.clearInterval(demoTimer.current);
-            }
-        };
-    }, []);
-
-    return (
-        <div className="rounded-xl border p-6 space-y-4">
-            <div>
-                <h2 className="text-xl font-semibold">
-                    Driver Location
-                </h2>
-
-                <p className="text-sm text-gray-500">
-                    GPS tracking for the current ride
-                </p>
-            </div>
-
-            <div className="flex flex-wrap gap-3">
-                {!tracking ? (
-                    <>
-                        <button
-                            onClick={startTracking}
-                            className="rounded-lg px-5 py-2 bg-blue-600 text-white hover:bg-blue-700"
-                        >
-                            Start Ride
-                        </button>
-
-                        <button
-                            onClick={startDemoRide}
-                            className="rounded-lg px-5 py-2 bg-purple-600 text-white hover:bg-purple-700"
-                        >
-                            Start Demo Ride
-                        </button>
-                    </>
-                ) : (
-                    <button
-                        onClick={stopTracking}
-                        className="rounded-lg px-5 py-2 bg-red-600 text-white hover:bg-red-700"
-                    >
-                        Stop Ride
-                    </button>
-                )}
-            </div>
-
-            {demoMode && (
-                <div className="rounded-lg bg-purple-50 border border-purple-200 p-4">
-                    <p className="font-semibold text-purple-700">
-                        ● DEMO RIDE ACTIVE
-                    </p>
-
-                    <p className="text-sm text-purple-600 mt-1">
-                        Simulated vehicle approaching Rajiv Chowk Demo Zone.
-                    </p>
-                </div>
-            )}
-
-            {tracking && !demoMode && (
-                <div className="rounded-lg bg-green-50 p-4">
-                    <p className="font-medium text-green-700">
-                        ● GPS Tracking Active
-                    </p>
-                </div>
-            )}
-
-            {location && (
-                <div className="space-y-2 rounded-lg bg-gray-50 p-4">
-                    <p>
-                        <strong>Latitude:</strong>{" "}
-                        {location.latitude.toFixed(6)}
-                    </p>
-
-                    <p>
-                        <strong>Longitude:</strong>{" "}
-                        {location.longitude.toFixed(6)}
-                    </p>
-
-                    <p>
-                        <strong>Accuracy:</strong>{" "}
-                        {Math.round(location.accuracy)} meters
-                    </p>
-                </div>
-            )}
-
-            {error && (
-                <div className="rounded-lg bg-red-50 p-4 text-red-600">
-                    {error}
-                </div>
-            )}
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5 shadow-sm">
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+            <LocateFixed className="w-5 h-5 text-blue-600" />
+            Live GPS Tracking &amp; Voice Alerts
+          </h2>
+          <p className="text-sm text-slate-500 mt-1">
+            Tracks your real movement continuously across all tabs and speaks a warning whenever you approach a mapped accident-prone region.
+          </p>
         </div>
-    );
+
+        {/* Voice Mute Toggle */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleMute}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-bold border transition ${
+              voiceMuted
+                ? "bg-slate-100 text-slate-600 border-slate-300 hover:bg-slate-200"
+                : "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
+            }`}
+            title={voiceMuted ? "Unmute voice alerts" : "Mute voice alerts"}
+          >
+            {voiceMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            {voiceMuted ? "Voice Muted" : "Voice Alerts ON"}
+          </button>
+
+          <button
+            type="button"
+            onClick={onTestVoice}
+            disabled={voiceMuted}
+            className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2.5 text-sm font-semibold border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed transition"
+            title={voiceMuted ? "Unmute first to test voice" : "Play a sample voice alert"}
+          >
+            <BellRing className="w-4 h-4" />
+            Test Voice
+          </button>
+        </div>
+      </div>
+
+      {/* Primary Action Buttons */}
+      <div className="flex flex-wrap items-center gap-3">
+        {!isTracking ? (
+          <button
+            type="button"
+            onClick={onStartTracking}
+            className="inline-flex items-center gap-2 rounded-xl px-5 py-3 bg-[#1a73e8] text-white text-sm font-bold hover:bg-[#1557b0] shadow-sm transition"
+          >
+            <LocateFixed className="w-4 h-4" />
+            Start Live Tracking
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onStopTracking}
+            className="inline-flex items-center gap-2 rounded-xl px-5 py-3 bg-red-600 text-white text-sm font-bold hover:bg-red-700 shadow-sm transition"
+          >
+            <Square className="w-4 h-4 fill-current" />
+            Stop Live Tracking
+          </button>
+        )}
+
+        <div className="flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+          <span className="font-semibold">Alert Range:</span>
+          <select
+            value={`${warningRadiusM}:${cautionRadiusM}`}
+            onChange={(e) => {
+              const [w, c] = e.target.value.split(":").map(Number);
+              onChangeAlertRadii(w, c);
+            }}
+            className="bg-transparent font-bold text-slate-800 outline-none cursor-pointer"
+          >
+            <option value="250:500">Warning 250 m / Caution 500 m</option>
+            <option value="500:1000">Warning 500 m / Caution 1 km</option>
+            <option value="1000:2000">Warning 1 km / Caution 2 km</option>
+            <option value="2000:5000">Warning 2 km / Caution 5 km</option>
+          </select>
+        </div>
+
+        {onOpenRouteSimulator && (
+          <button
+            type="button"
+            onClick={onOpenRouteSimulator}
+            className="inline-flex items-center gap-2 rounded-xl px-4 py-2.5 bg-indigo-50 text-indigo-700 border border-indigo-200 text-sm font-semibold hover:bg-indigo-100 transition"
+          >
+            <Navigation className="w-4 h-4" />
+            Open Map &amp; Follow Live →
+          </button>
+        )}
+      </div>
+
+      {/* Live Tracking Status Banner */}
+      {isTracking && (
+        <div className="rounded-xl bg-green-50 border border-green-200 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="w-3 h-3 rounded-full bg-green-500 animate-pulse" />
+            <div>
+              <p className="font-bold text-green-800 text-sm">
+                Live GPS Tracking Active (Continues Across All Pages)
+              </p>
+              <p className="text-xs text-green-700">
+                {voiceMuted
+                  ? "Visual alerts active — voice is currently muted."
+                  : `Audio + voice alerts armed for Caution (≤ ${cautionRadiusM >= 1000 ? `${cautionRadiusM / 1000} km` : `${cautionRadiusM} m`}) and Warning (≤ ${warningRadiusM >= 1000 ? `${warningRadiusM / 1000} km` : `${warningRadiusM} m`}).`}
+              </p>
+            </div>
+          </div>
+          {currentLocation?.timestamp && (
+            <span className="text-[11px] font-medium text-green-700">
+              Updated {new Date(currentLocation.timestamp).toLocaleTimeString()}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Live Telemetry */}
+      {currentLocation && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+          <div className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+            <p className="text-[11px] uppercase font-semibold text-slate-400">Latitude</p>
+            <p className="font-mono font-bold text-slate-900 mt-0.5">
+              {currentLocation.latitude.toFixed(6)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+            <p className="text-[11px] uppercase font-semibold text-slate-400">Longitude</p>
+            <p className="font-mono font-bold text-slate-900 mt-0.5">
+              {currentLocation.longitude.toFixed(6)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+            <p className="text-[11px] uppercase font-semibold text-slate-400">GPS Accuracy</p>
+            <p className="font-bold text-slate-900 mt-0.5">
+              ±{Math.round(currentLocation.accuracy)} m
+            </p>
+          </div>
+          <div className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+            <p className="text-[11px] uppercase font-semibold text-slate-400 flex items-center gap-1">
+              <Gauge className="w-3 h-3" />
+              Speed
+            </p>
+            <p className="font-bold text-slate-900 mt-0.5">
+              {currentLocation.speedKmh !== null && currentLocation.speedKmh !== undefined
+                ? `${Math.round(currentLocation.speedKmh)} km/h`
+                : "Stationary / N/A"}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {voiceStatus && (
+        <div className="rounded-xl bg-primary-container border border-blue-200 px-4 py-2.5 text-xs font-semibold text-on-primary-container">
+          Voice Status: {voiceStatus}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl bg-red-50 border border-red-200 p-4 text-sm text-red-700 font-medium">
+          {error}
+        </div>
+      )}
+    </div>
+  );
 }

@@ -9,7 +9,7 @@ from api.database.supabase import (
     is_persistent_storage,
     is_supabase_configured,
 )
-from api.routes import accidents, demo, zones
+from api.routes import accidents, demo, routing, zones
 from api.services.accident_record_service import (
     AccidentRecordService,
     InMemoryAccidentRecordStore,
@@ -33,49 +33,42 @@ async def lifespan(app: FastAPI):
             "Using temporary IN_MEMORY_FALLBACK store (data resets on restart)."
         )
 
-        # 1. Load existing 2024 accident-zone dataset into InMemoryZoneStore only.
+        # 1. Load unified All-India + Andhra Pradesh & Kakinada verified black-spot dataset first
+        # (falls back to AP-only or MH/PB CSVs if unified file is absent).
         if not InMemoryZoneStore.get_zones():
-            zones_csv = os.path.join(data_raw_dir, "accident_zones_2024_normalized.csv")
+            official_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)),
+                "data",
+                "official",
+            )
+            all_india_csv = os.path.join(official_dir, "all_india_accident_zones.csv")
+            ap_official_csv = os.path.join(official_dir, "andhra_pradesh_accident_zones.csv")
+            multi_state_csv = os.path.join(official_dir, "india_official_black_spots.csv")
+            if os.path.exists(all_india_csv):
+                zones_csv = all_india_csv
+            elif os.path.exists(ap_official_csv):
+                zones_csv = ap_official_csv
+            elif os.path.exists(multi_state_csv):
+                zones_csv = multi_state_csv
+            else:
+                zones_csv = os.path.join(data_raw_dir, "accident_zones_2024_normalized.csv")
             if os.path.exists(zones_csv):
                 try:
                     service = DataService()
                     records, issues = service.load_and_process_csv(zones_csv)
                     InMemoryZoneStore.upsert_zones(records)
                     print(
-                        f"[Data Module] Loaded {len(records)} real 2024 accident-zone "
-                        f"records into fallback store."
+                        f"[Data Module] Loaded {len(records)} official accident-zone "
+                        f"records from {os.path.basename(zones_csv)}."
                     )
                     if issues:
                         print(
                             f"[Data Module] Zone validation issues found: {len(issues)}"
                         )
                 except Exception as e:
-                    print(f"[Warning] Could not load 2024 accident-zone data: {e}")
+                    print(f"[Warning] Could not load accident-zone data: {e}")
             else:
-                print(f"[Warning] 2024 dataset not found: {zones_csv}")
-
-        # 2. Load synthetic 100 individual accident records into a SEPARATE store.
-        if InMemoryAccidentRecordStore.count() == 0:
-            records_csv = os.path.join(
-                data_raw_dir, "india_road_accidents_dummy_100_no_source.csv"
-            )
-            if os.path.exists(records_csv):
-                try:
-                    rec_service = AccidentRecordService()
-                    acc_records, acc_issues = rec_service.load_and_process_csv(records_csv)
-                    inserted, updated = InMemoryAccidentRecordStore.upsert_records(acc_records)
-                    print(
-                        f"[Accident Records] Loaded {inserted} new / {updated} updated "
-                        f"SYNTHETIC_DEMO_DATA records into separate fallback store."
-                    )
-                    if acc_issues:
-                        print(
-                            f"[Accident Records] Validation issues found: {len(acc_issues)}"
-                        )
-                except Exception as e:
-                    print(f"[Warning] Could not load synthetic accident records: {e}")
-            else:
-                print(f"[Warning] Synthetic accident records CSV not found: {records_csv}")
+                print(f"[Warning] Official dataset not found: {zones_csv}")
 
     yield
 
@@ -126,13 +119,16 @@ app.add_middleware(
 )
 
 
-# Real 2024 accident-zone routes
+# Verified official accident-zone routes
 app.include_router(zones.router)
+
+# Real OSRM/Nominatim routing & black-spot corridor analysis routes
+app.include_router(routing.router)
 
 # Individual accident records, hotspot clustering & analytics routes
 app.include_router(accidents.router)
 
-# Demo GPS-zone routes
+# Demo GPS-zone routes (explicitly isolated demo endpoint)
 app.include_router(demo.router)
 
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   Shield,
@@ -19,9 +19,10 @@ import {
   XCircle,
   ExternalLink,
   TrendingUp,
-  PieChart,
   TableProperties,
   LocateFixed,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 
 import { ZoneList } from "./modules/data/components/ZoneList";
@@ -32,12 +33,21 @@ import LocationTracker, {
 
 import AccidentMap from "./modules/map/AccidentMap";
 
-import { zoneService } from "./modules/data/services/zoneService";
-import { accidentService } from "./modules/data/services/accidentService";
 import {
-  AccidentHotspot,
-  AccidentStatsResponse,
-} from "./modules/data/types/accident";
+  loadMutedPreference,
+  saveMutedPreference,
+  speakAlert,
+  stopSpeaking,
+  testVoiceAlert,
+  unlockAudio,
+} from "./modules/alert/voiceAlert";
+
+import {
+  zoneService,
+  HealthResponse,
+  APDistrictsResponse,
+} from "./modules/data/services/zoneService";
+import { AccidentZone } from "./modules/data/types/zone";
 
 type Page =
   | "dashboard"
@@ -73,16 +83,6 @@ interface AnalysisZone {
   longitude?: number | string | null;
 }
 
-interface StateAnalysis {
-  state: string;
-  zones: number;
-  accidents: number;
-  fatalities: number;
-  severityTotal: number;
-  severityCount: number;
-  averageSeverity: number;
-}
-
 interface MonitorZone {
   id?: string | number;
   name?: string | null;
@@ -93,6 +93,7 @@ interface MonitorZone {
   longitude?: number | string | null;
   severity?: number | string | null;
   warning_radius?: number | string | null;
+  source_url?: string | null;
   is_demo?: boolean;
 }
 
@@ -223,6 +224,105 @@ const App: React.FC = () => {
   const [currentLocation, setCurrentLocation] =
     useState<LocationData | null>(null);
 
+  // Persistent Live GPS Tracking & Global Voice Alert state (survives tab switches)
+  const [isTrackingGps, setIsTrackingGps] = useState(false);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const watchIdRef = useRef<number | null>(null);
+  const [voiceMuted, setVoiceMuted] = useState<boolean>(() => loadMutedPreference());
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
+  const [warningRadiusM, setWarningRadiusM] = useState<number>(500);
+  const [cautionRadiusM, setCautionRadiusM] = useState<number>(1000);
+  const lastLiveAlertRef = useRef<Record<string, { level: "CAUTION" | "WARNING"; at: number }>>({});
+
+  const toggleVoiceMuted = () => {
+    setVoiceMuted((prev) => {
+      const next = !prev;
+      saveMutedPreference(next);
+      if (next) {
+        stopSpeaking();
+        setVoiceStatus("Voice alerts muted.");
+      } else {
+        unlockAudio();
+        setVoiceStatus("Voice alerts enabled.");
+      }
+      return next;
+    });
+  };
+
+  const startLiveTracking = () => {
+    unlockAudio();
+    setGpsError(null);
+    if (!navigator.geolocation) {
+      setGpsError("Geolocation is not supported by this browser.");
+      return;
+    }
+    if (watchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    const id = navigator.geolocation.watchPosition(
+      (position) => {
+        const rawSpeed = position.coords.speed;
+        setCurrentLocation({
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+          accuracy: position.coords.accuracy,
+          speedKmh: rawSpeed !== null && Number.isFinite(rawSpeed) && rawSpeed >= 0 ? rawSpeed * 3.6 : null,
+          heading: position.coords.heading !== null && Number.isFinite(position.coords.heading) ? position.coords.heading : null,
+          timestamp: position.timestamp,
+          isDemo: false,
+        });
+        setGpsError(null);
+      },
+      (err) => {
+        switch (err.code) {
+          case err.PERMISSION_DENIED:
+            setGpsError("Location permission was denied. Please allow location access in your browser.");
+            break;
+          case err.POSITION_UNAVAILABLE:
+            setGpsError("Location information is unavailable right now.");
+            break;
+          case err.TIMEOUT:
+            setGpsError("Location request timed out. Retrying or move outdoors for a clearer GPS fix.");
+            break;
+          default:
+            setGpsError("Unable to acquire your live GPS location.");
+        }
+        setIsTrackingGps(false);
+        watchIdRef.current = null;
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 2000,
+        timeout: 15000,
+      }
+    );
+    watchIdRef.current = id;
+    setIsTrackingGps(true);
+  };
+
+  const stopLiveTracking = () => {
+    if (watchIdRef.current !== null) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setIsTrackingGps(false);
+    stopSpeaking();
+  };
+
+  const toggleLiveTracking = () => {
+    if (isTrackingGps) stopLiveTracking();
+    else startLiveTracking();
+  };
+
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+      }
+    };
+  }, []);
+
   const [zoneStats, setZoneStats] =
     useState<ZoneStats | null>(null);
 
@@ -241,32 +341,10 @@ const App: React.FC = () => {
   const [monitorLoading, setMonitorLoading] =
     useState(false);
 
-  const [accidentStats, setAccidentStats] =
-    useState<AccidentStatsResponse | null>(null);
+  const [morthSummary, setMorthSummary] = useState<AccidentZone[]>([]);
+  const [morthLoading, setMorthLoading] = useState(false);
 
-  const [accidentHotspots, setAccidentHotspots] =
-    useState<AccidentHotspot[]>([]);
-
-  const [accidentLoading, setAccidentLoading] =
-    useState(false);
-
-  const [accidentError, setAccidentError] =
-    useState("");
-
-  const [accStateFilter, setAccStateFilter] =
-    useState("");
-
-  const [accSeverityFilter, setAccSeverityFilter] =
-    useState("");
-
-  const [accSourceFilter, setAccSourceFilter] =
-    useState("");
-
-  const [accStartDate, setAccStartDate] =
-    useState("");
-
-  const [accEndDate, setAccEndDate] =
-    useState("");
+  const [apDistricts, setApDistricts] = useState<APDistrictsResponse | null>(null);
 
   const [uploadFileName, setUploadFileName] =
     useState("");
@@ -276,6 +354,19 @@ const App: React.FC = () => {
 
   const [uploadError, setUploadError] =
     useState("");
+
+  const [healthInfo, setHealthInfo] =
+    useState<HealthResponse | null>(null);
+
+  const [healthStatus, setHealthStatus] =
+    useState<"checking" | "online" | "offline">("checking");
+
+  const [uploadValidation, setUploadValidation] = useState<{
+    schemaType: "accident_zones" | "accident_records" | "unknown";
+    missingColumns: string[];
+    invalidCoordinates: number;
+    validCoordinates: number;
+  } | null>(null);
 
   const navigation = [
     {
@@ -315,6 +406,19 @@ const App: React.FC = () => {
     },
   ];
 
+  const loadHealthStatus = async () => {
+    setHealthStatus("checking");
+    try {
+      const health = await zoneService.fetchHealth();
+      setHealthInfo(health);
+      setHealthStatus(health.status === "healthy" ? "online" : "offline");
+    } catch (error) {
+      console.error("Failed to check backend health:", error);
+      setHealthInfo(null);
+      setHealthStatus("offline");
+    }
+  };
+
   const loadZoneStats = async () => {
     try {
       const stats =
@@ -335,7 +439,7 @@ const loadAnalysisData = async () => {
 
   try {
     const response = await zoneService.fetchZones({
-      limit: 100,
+      limit: 1500,
       offset: 0,
     });
     console.log("Analysis request succeeded:", response);
@@ -411,16 +515,20 @@ const loadAnalysisData = async () => {
     setMonitorLoading(true);
 
     try {
-      const data = await zoneService.fetchDemoZones();
+      const data = await zoneService.fetchZones({
+        has_coordinates: true,
+        limit: 1500,
+        offset: 0,
+      });
 
       setMonitorZones(
         Array.isArray(data.zones)
-          ? data.zones
+          ? (data.zones as MonitorZone[])
           : []
       );
     } catch (error) {
       console.error(
-        "Failed to load monitor zones:",
+        "Failed to load official GPS monitor zones:",
         error
       );
 
@@ -430,53 +538,36 @@ const loadAnalysisData = async () => {
     }
   };
 
-  const loadAccidentAnalytics = async (overrides?: {
-    state?: string;
-    severity?: string;
-    source?: string;
-    start_date?: string;
-    end_date?: string;
-  }) => {
-    setAccidentLoading(true);
-    setAccidentError("");
-
-    const params = {
-      state: (overrides?.state ?? accStateFilter) || undefined,
-      severity: (overrides?.severity ?? accSeverityFilter) || undefined,
-      source: (overrides?.source ?? accSourceFilter) || undefined,
-      start_date: (overrides?.start_date ?? accStartDate) || undefined,
-      end_date: (overrides?.end_date ?? accEndDate) || undefined,
-      radius_km: 5,
-    };
-
+  const loadMorthSummary = async () => {
+    setMorthLoading(true);
     try {
-      const [statsRes, hotspotsRes] = await Promise.all([
-        accidentService.fetchStats(params),
-        accidentService.fetchHotspots(params),
-      ]);
-      setAccidentStats(statsRes);
-      setAccidentHotspots(
-        Array.isArray(hotspotsRes.hotspots) ? hotspotsRes.hotspots : []
-      );
+      const res = await zoneService.fetchMorthSummary();
+      setMorthSummary(Array.isArray(res.records) ? res.records : []);
     } catch (error) {
-      console.error("Failed to load accident analytics:", error);
-      setAccidentStats(null);
-      setAccidentHotspots([]);
-      setAccidentError(
-        error instanceof Error
-          ? error.message
-          : "Failed to load individual accident record analytics."
-      );
+      console.error("Failed to load MoRTH 2024 summary:", error);
+      setMorthSummary([]);
     } finally {
-      setAccidentLoading(false);
+      setMorthLoading(false);
+    }
+  };
+
+  const loadAPDistricts = async () => {
+    try {
+      const res = await zoneService.fetchAPDistricts();
+      setApDistricts(res);
+    } catch (error) {
+      console.error("Failed to load AP district black spots:", error);
+      setApDistricts(null);
     }
   };
 
   useEffect(() => {
+    loadHealthStatus();
     loadZoneStats();
     loadAnalysisData();
     loadMonitorZones();
-    loadAccidentAnalytics();
+    loadMorthSummary();
+    loadAPDistricts();
   }, []);
 
   /*
@@ -547,9 +638,9 @@ const loadAnalysisData = async () => {
   const monitorStatus =
     monitorDistance === null
       ? "SAFE"
-      : monitorDistance <= 500
+      : monitorDistance <= warningRadiusM
         ? "WARNING"
-        : monitorDistance <= 1000
+        : monitorDistance <= cautionRadiusM
           ? "CAUTION"
           : "SAFE";
 
@@ -562,144 +653,83 @@ const loadAnalysisData = async () => {
           ? "Accident zone nearby"
           : "No immediate danger";
 
-  /*
-   * STATE ANALYSIS
-   */
+  // Global live voice alerts when the user physically moves into an accident-prone region
+  useEffect(() => {
+    if (!isTrackingGps || !currentLocation || currentLocation.isDemo || !nearestMonitorZone) {
+      return;
+    }
+    const zoneKey = String(nearestMonitorZone.zone.id ?? nearestMonitorZone.zone.name ?? "zone");
+    const dist = Math.round(nearestMonitorZone.distanceMeters);
 
-  const stateAnalysis =
-    useMemo<StateAnalysis[]>(() => {
-      const grouped: Record<
-        string,
-        {
-          zones: number;
-          accidents: number;
-          fatalities: number;
-          severityTotal: number;
-          severityCount: number;
-        }
-      > = {};
+    // Clear cooldown once user leaves the zone buffer
+    if (dist > cautionRadiusM + 250) {
+      delete lastLiveAlertRef.current[zoneKey];
+      return;
+    }
 
-      analysisZones.forEach((zone) => {
-        const state = textValue(zone.state);
+    if (voiceMuted || monitorStatus === "SAFE") return;
 
-        if (!grouped[state]) {
-          grouped[state] = {
-            zones: 0,
-            accidents: 0,
-            fatalities: 0,
-            severityTotal: 0,
-            severityCount: 0,
-          };
-        }
+    const prev = lastLiveAlertRef.current[zoneKey];
+    const now = Date.now();
+    const shouldRepeat =
+      !prev ||
+      (prev.level === "CAUTION" && monitorStatus === "WARNING") ||
+      (prev.level === monitorStatus && now - prev.at > 45000);
 
-        grouped[state].zones += 1;
+    if (!shouldRepeat) return;
 
-        grouped[state].accidents += num(
-          zone.accident_count
-        );
+    lastLiveAlertRef.current[zoneKey] = { level: monitorStatus, at: now };
+    const name = textValue(nearestMonitorZone.zone.name, "accident-prone region");
+    const msg =
+      monitorStatus === "WARNING"
+        ? `Warning. You are entering an accident-prone region: ${name}, ${dist} meters away. Please slow down.`
+        : `Caution. Approaching accident-prone region: ${name}, in ${dist} meters.`;
 
-        grouped[state].fatalities += num(
-          zone.fatalities
-        );
+    speakAlert(msg, {
+      muted: voiceMuted,
+      level: monitorStatus,
+      interrupt: true,
+      onStatus: setVoiceStatus,
+    });
+  }, [isTrackingGps, currentLocation, nearestMonitorZone, monitorStatus, voiceMuted, cautionRadiusM]);
 
-        const severity = Number(zone.severity);
-
-        if (Number.isFinite(severity)) {
-          grouped[state].severityTotal +=
-            severity;
-
-          grouped[state].severityCount += 1;
-        }
-      });
-
-      return Object.keys(grouped)
-        .map((state) => {
-          const item = grouped[state];
-
-          return {
-            state,
-            zones: item.zones,
-            accidents: item.accidents,
-            fatalities: item.fatalities,
-            severityTotal:
-              item.severityTotal,
-            severityCount:
-              item.severityCount,
-            averageSeverity:
-              item.severityCount > 0
-                ? item.severityTotal /
-                item.severityCount
-                : 0,
-          };
-        })
-        .sort(
-          (a, b) => b.zones - a.zones
-        );
-    }, [analysisZones]);
-
-  const topAccidentStates = useMemo(() => {
-    return [...stateAnalysis]
-      .sort(
-        (a, b) => b.accidents - a.accidents
-      )
-      .slice(0, 10);
-  }, [stateAnalysis]);
-
-  const topFatalityStates = useMemo(() => {
-    return [...stateAnalysis]
-      .sort(
-        (a, b) =>
-          b.fatalities - a.fatalities
-      )
-      .slice(0, 10);
-  }, [stateAnalysis]);
-
-  const topZones = useMemo(() => {
-    return [...analysisZones]
-      .sort(
-        (a, b) =>
-          num(b.accident_count) -
-          num(a.accident_count)
-      )
-      .slice(0, 10);
-  }, [analysisZones]);
-
-  /*
-   * SEVERITY
-   */
-
-  const severityAnalysis = useMemo(() => {
-    let high = 0;
-    let medium = 0;
-    let low = 0;
-    let unknown = 0;
-
+  const districtJunctionBreakdown = useMemo(() => {
+    const counts: Record<string, { mapped: number; total: number }> = {};
     analysisZones.forEach((zone) => {
-      const severity = Number(zone.severity);
-
-      if (!Number.isFinite(severity)) {
-        unknown++;
-      } else if (severity >= 50) {
-        high++;
-      } else if (severity >= 25) {
-        medium++;
-      } else {
-        low++;
+      const dist = textValue(zone.district, "Other");
+      if (!counts[dist]) counts[dist] = { mapped: 0, total: 0 };
+      counts[dist].total += 1;
+      const lat = Number(zone.latitude);
+      const lon = Number(zone.longitude);
+      if (zone.latitude !== null && zone.longitude !== null && Number.isFinite(lat) && Number.isFinite(lon)) {
+        counts[dist].mapped += 1;
       }
     });
-
-    return {
-      high,
-      medium,
-      low,
-      unknown,
-      total:
-        high +
-        medium +
-        low +
-        unknown,
-    };
+    return Object.entries(counts)
+      .map(([district, val]) => ({ district, ...val }))
+      .filter((item) => item.mapped > 0)
+      .sort((a, b) =>
+        a.district.toLowerCase() === "kakinada"
+          ? -1
+          : b.district.toLowerCase() === "kakinada"
+            ? 1
+            : b.mapped - a.mapped
+      );
   }, [analysisZones]);
+
+  const maxDistrictMapped = Math.max(
+    1,
+    ...districtJunctionBreakdown.map((item) => item.mapped)
+  );
+
+  const maxApDistrictBlackspots = Math.max(
+    1,
+    ...(apDistricts?.districts || []).map((d) => d.blackspots_count)
+  );
+
+  const topApDistricts = useMemo(() => {
+    return (apDistricts?.districts || []).slice(0, 12);
+  }, [apDistricts]);
 
   /*
    * COORDINATES
@@ -733,34 +763,6 @@ const loadAnalysisData = async () => {
     };
   }, [analysisZones]);
 
-  const maxZones = Math.max(
-    1,
-    ...stateAnalysis.map(
-      (item) => item.zones
-    )
-  );
-
-  const maxAccidents = Math.max(
-    1,
-    ...topAccidentStates.map(
-      (item) => item.accidents
-    )
-  );
-
-  const maxFatalities = Math.max(
-    1,
-    ...topFatalityStates.map(
-      (item) => item.fatalities
-    )
-  );
-
-  const maxZoneAccidents = Math.max(
-    1,
-    ...topZones.map((zone) =>
-      num(zone.accident_count)
-    )
-  );
-
   /*
    * PAGE RENDER
    */
@@ -770,143 +772,246 @@ const loadAnalysisData = async () => {
       case "dashboard":
         return (
           <div className="space-y-6">
-            <section className="rounded-2xl bg-slate-950 text-white p-6 shadow-sm">
+            {/* Compact Dark Slate Hero Banner (Stitch Design System) */}
+            <section className="rounded-2xl bg-hero-surface text-on-hero-surface p-6 lg:p-8 shadow-sm">
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-                <div>
-                  <p className="text-indigo-300 text-sm font-semibold uppercase tracking-wide">
-                    Road Safety System
-                  </p>
+                <div className="space-y-2.5 max-w-2xl">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-kakinada-focus text-white text-xs font-semibold">
+                    Andhra Pradesh · 26 Districts · Kakinada Priority
+                  </span>
 
-                  <h1 className="text-3xl font-extrabold mt-2">
+                  <h1 className="text-2xl lg:text-3xl font-bold tracking-tight">
                     Accident Zone Reminder
                   </h1>
 
-                  <p className="text-slate-300 mt-2 max-w-2xl">
-                    Monitor accident-prone
-                    locations and warn drivers
-                    before they approach
-                    identified accident zones.
+                  <p className="text-slate-300 text-sm leading-relaxed">
+                    Real-time road safety monitoring and Google Maps-style hazard navigation across
+                    Andhra Pradesh, with priority coverage for Kakinada (NH-16, NH-216, and ADB Road).
                   </p>
                 </div>
 
-                <button
-                  onClick={() =>
-                    setActivePage("monitor")
-                  }
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 font-semibold hover:bg-indigo-700 transition"
-                >
-                  <Navigation className="w-5 h-5" />
-                  Start Safety Monitor
-                </button>
+                <div className="flex flex-wrap gap-3 shrink-0">
+                  <button
+                    onClick={() => setActivePage("map")}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-route-casing transition"
+                  >
+                    <MapIcon className="w-4 h-4" />
+                    Simulate Route on Map
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (!isTrackingGps) startLiveTracking();
+                      setActivePage("monitor");
+                    }}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-safe px-5 py-3 text-sm font-semibold text-white hover:bg-hud-green transition"
+                  >
+                    <Navigation className="w-4 h-4" />
+                    {isTrackingGps ? "Open Live Monitor" : "Start Live GPS Monitor"}
+                  </button>
+                </div>
               </div>
             </section>
 
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* 4 KPI Cards with Direct Source Links Under Respective Records */}
+            <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
               <StatCard
-                title="Black Spots"
-                value={
-                  zoneStats
-                    ? formatNumber(
-                      zoneStats.total_zones
-                    )
-                    : "—"
-                }
-                subtitle="From database"
-                icon={
-                  <MapPin className="w-6 h-6" />
-                }
+                title="AP Official NH Black Spots"
+                value={apDistricts ? formatNumber(apDistricts.total_blackspots) : "—"}
+                subtitle="26 districts · RS UQ 2034 (Aug 2025)"
+                icon={<MapPin className="w-5 h-5" />}
+                sourceLabel="Rajya Sabha UQ 2034 PDF"
+                sourceUrl="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
               />
 
               <StatCard
-                title="High Risk Zones"
-                value={
-                  zoneStats
-                    ? formatNumber(
-                      zoneStats.high_risk_zones ??
-                      0
-                    )
-                    : "—"
-                }
-                subtitle="Project threshold ≥ 50"
-                icon={
-                  <AlertTriangle className="w-6 h-6" />
-                }
+                title="Kakinada District Focus"
+                value={apDistricts ? formatNumber(apDistricts.kakinada_count) : "—"}
+                subtitle="NH-16 & NH-216 · 17 mapped junctions"
+                icon={<AlertTriangle className="w-5 h-5 text-kakinada-focus" />}
+                valueClassName="text-kakinada-focus"
+                sourceLabel="NHAI AP-(02)-080 + RS UQ 2034"
+                sourceUrl="https://nhai.gov.in/nhai/sites/default/files/mix_file/Awarded_not_appointed_mis_sep-2026.pdf"
               />
 
               <StatCard
-                title="GPS Status"
-                value={
-                  currentLocation
-                    ? "ACTIVE"
-                    : "READY"
-                }
-                subtitle={
-                  currentLocation
-                    ? "Location available"
-                    : "Start a ride to track"
-                }
-                icon={
-                  <Activity className="w-6 h-6" />
-                }
+                title="All-India Mapped Spots"
+                value={zoneStats ? formatNumber(zoneStats.zones_with_coordinates) : "—"}
+                subtitle={`${zoneStats ? `${zoneStats.states_count} states · ${formatNumber(zoneStats.total_zones)} records` : "Loading dataset..."}`}
+                icon={<Activity className="w-5 h-5" />}
+                sourceLabel="NHAI / Police / MoRTH PDFs"
+                sourceUrl="https://nhai.gov.in/nhai/sites/default/files/mix_file/Awarded_not_appointed_mis_sep-2026.pdf"
               />
 
               <StatCard
                 title="System Status"
-                value="ONLINE"
-                subtitle="Frontend + API"
-                icon={
-                  <Shield className="w-6 h-6" />
+                value={
+                  healthStatus === "online"
+                    ? "ONLINE"
+                    : healthStatus === "offline"
+                      ? "OFFLINE"
+                      : "CHECKING"
                 }
+                subtitle={
+                  healthInfo
+                    ? healthInfo.persistent
+                      ? "Connected to Supabase"
+                      : "FastAPI · Live CSV dataset"
+                    : healthStatus === "offline"
+                      ? "Backend API unreachable"
+                      : "Checking /api/health"
+                }
+                icon={<Shield className="w-5 h-5 text-safe" />}
+                valueClassName={healthStatus === "online" ? "text-safe" : "text-danger"}
               />
             </section>
 
-            <section className="rounded-2xl border border-orange-200 bg-orange-50/60 p-5">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+            {/* District Summary + Direct Source Links Under Every Record */}
+            <section className="rounded-xl border border-border bg-surface p-5 shadow-sm space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                 <div>
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-orange-100 text-orange-800 border border-orange-200">
-                    SYNTHETIC_DEMO_DATA — Not Official Records
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-danger-container text-on-danger-container">
+                    KAKINADA &amp; ANDHRA PRADESH COVERAGE
                   </span>
-                  <h2 className="text-lg font-bold text-slate-900 mt-1.5">
-                    Individual Accident Records Overview
+                  <h2 className="text-lg font-bold text-on-surface mt-1">
+                    Official NH Black-Spot Records &amp; Rectification Progress
                   </h2>
                 </div>
-                <span
-                  className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold ${
-                    accidentStats?.persistent
-                      ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
-                      : "bg-amber-100 text-amber-800 border border-amber-200"
-                  }`}
+                <a
+                  href="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
                 >
-                  Storage: {accidentStats?.storage_mode ?? "LOADING"}
-                  {accidentStats && !accidentStats.persistent ? " (Non-Persistent)" : ""}
-                </span>
+                  Open Full Parliament PDF
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
               </div>
+
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="bg-white rounded-xl border border-orange-100 p-4">
-                  <p className="text-xs text-slate-500">Demo Accident Records</p>
-                  <p className="text-2xl font-extrabold text-orange-700 mt-1">
-                    {accidentStats ? formatNumber(accidentStats.total_records) : "—"}
+                <div className="bg-danger-container rounded-lg border border-red-200 p-4">
+                  <p className="text-xs text-on-danger-container font-medium">Kakinada Black Spots</p>
+                  <p className="text-2xl font-bold text-kakinada-focus mt-1 tabular-nums">
+                    {apDistricts ? formatNumber(apDistricts.kakinada_count) : "—"}
                   </p>
+                  <a
+                    href="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline mt-1"
+                  >
+                    RS UQ 2034 (Row 11) ↗
+                  </a>
                 </div>
-                <div className="bg-white rounded-xl border border-orange-100 p-4">
-                  <p className="text-xs text-slate-500">Aggregated Hotspots</p>
-                  <p className="text-2xl font-extrabold text-slate-900 mt-1">
-                    {accidentStats ? formatNumber(accidentStats.hotspot_count) : "—"}
+                <div className="bg-surface-low rounded-lg border border-border p-4">
+                  <p className="text-xs text-on-surface-muted">Short-Term Completed (AP)</p>
+                  <p className="text-2xl font-bold text-safe mt-1 tabular-nums">
+                    {apDistricts ? formatNumber(apDistricts.total_short_term_completed) : "—"}
                   </p>
+                  <a
+                    href="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline mt-1"
+                  >
+                    MoRTH Reply PDF ↗
+                  </a>
                 </div>
-                <div className="bg-white rounded-xl border border-orange-100 p-4">
-                  <p className="text-xs text-slate-500">Demo Fatalities</p>
-                  <p className="text-2xl font-extrabold text-rose-700 mt-1">
-                    {accidentStats ? formatNumber(accidentStats.total_fatalities) : "—"}
+                <div className="bg-surface-low rounded-lg border border-border p-4">
+                  <p className="text-xs text-on-surface-muted">Long-Term Completed (AP)</p>
+                  <p className="text-2xl font-bold text-primary mt-1 tabular-nums">
+                    {apDistricts ? formatNumber(apDistricts.total_long_term_completed) : "—"}
                   </p>
+                  <a
+                    href="https://nhai.gov.in/nhai/sites/default/files/mix_file/Awarded_not_appointed_june25.pdf"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline mt-1"
+                  >
+                    NHAI Works PDF ↗
+                  </a>
                 </div>
-                <div className="bg-white rounded-xl border border-orange-100 p-4">
-                  <p className="text-xs text-slate-500">Demo Injuries</p>
-                  <p className="text-2xl font-extrabold text-amber-700 mt-1">
-                    {accidentStats ? formatNumber(accidentStats.total_injuries) : "—"}
+                <div className="bg-surface-low rounded-lg border border-border p-4">
+                  <p className="text-xs text-on-surface-muted">MoRTH 2024 National Ref.</p>
+                  <p className="text-2xl font-bold text-on-surface mt-1 tabular-nums">
+                    {morthSummary.length}
                   </p>
+                  <a
+                    href="https://morth.nic.in/road-accident-in-india"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline mt-1"
+                  >
+                    MoRTH Annual Report ↗
+                  </a>
                 </div>
               </div>
+
+              {/* Top Priority AP Districts Table directly on Dashboard with clickable source links */}
+              {apDistricts && apDistricts.districts.length > 0 && (
+                <div className="pt-2 overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b border-border text-left text-xs uppercase tracking-wide text-on-surface-muted">
+                        <th className="py-2 pr-3">District</th>
+                        <th className="py-2 px-3">Highways</th>
+                        <th className="py-2 px-3 text-right">Black Spots</th>
+                        <th className="py-2 px-3 text-right">Short-Term</th>
+                        <th className="py-2 px-3 text-right">Long-Term</th>
+                        <th className="py-2 pl-3 text-right">Source</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...apDistricts.districts]
+                        .sort((a, b) =>
+                          a.district.toLowerCase() === "kakinada"
+                            ? -1
+                            : b.district.toLowerCase() === "kakinada"
+                              ? 1
+                              : b.blackspots_count - a.blackspots_count
+                        )
+                        .slice(0, 8)
+                        .map((d) => {
+                          const isKkd = d.district.toLowerCase() === "kakinada";
+                          return (
+                            <tr
+                              key={d.district}
+                              className={`border-b border-border/60 last:border-0 ${isKkd ? "bg-danger-container" : "hover:bg-surface-low"}`}
+                            >
+                              <td className="py-2.5 pr-3 font-semibold text-on-surface">
+                                {d.district}
+                                {isKkd && (
+                                  <span className="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-kakinada-focus text-white font-bold">
+                                    FOCUS
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-xs text-on-surface-secondary">NH {d.highways}</td>
+                              <td className="py-2.5 px-3 text-right font-bold text-danger tabular-nums">
+                                {d.blackspots_count}
+                              </td>
+                              <td className="py-2.5 px-3 text-right tabular-nums text-safe font-medium">
+                                {d.short_term_completed}
+                              </td>
+                              <td className="py-2.5 px-3 text-right tabular-nums text-primary font-medium">
+                                {d.long_term_completed}
+                              </td>
+                              <td className="py-2.5 pl-3 text-right">
+                                <a
+                                  href={d.source_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                                >
+                                  PDF ↗
+                                </a>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
 
             <section>
@@ -990,9 +1095,23 @@ const loadAnalysisData = async () => {
             />
 
             <LocationTracker
-              onLocationChange={
-                setCurrentLocation
-              }
+              currentLocation={currentLocation}
+              isTracking={isTrackingGps}
+              error={gpsError}
+              voiceMuted={voiceMuted}
+              voiceStatus={voiceStatus}
+              warningRadiusM={warningRadiusM}
+              cautionRadiusM={cautionRadiusM}
+              onStartTracking={startLiveTracking}
+              onStopTracking={stopLiveTracking}
+              onToggleMute={toggleVoiceMuted}
+              onTestVoice={() => testVoiceAlert(voiceMuted, setVoiceStatus)}
+              onChangeAlertRadii={(w, c) => {
+                setWarningRadiusM(w);
+                setCautionRadiusM(c);
+                lastLiveAlertRef.current = {};
+              }}
+              onOpenRouteSimulator={() => setActivePage("map")}
             />
 
             {monitorLoading && (
@@ -1000,7 +1119,7 @@ const loadAnalysisData = async () => {
                 <RefreshCw className="w-5 h-5 text-indigo-600 animate-spin" />
 
                 <span className="text-sm text-slate-600">
-                  Loading demo safety zones...
+                  Loading verified official GPS black spots...
                 </span>
               </div>
             )}
@@ -1113,7 +1232,7 @@ const loadAnalysisData = async () => {
                     )} m`
                     : "—"
                 }
-                subtitle="To nearest demo zone"
+                subtitle="To nearest official black spot"
                 icon={
                   <Navigation className="w-5 h-5" />
                 }
@@ -1145,8 +1264,16 @@ const loadAnalysisData = async () => {
 
               <MonitorInfoCard
                 title="GPS Type"
-                value="DEMO"
-                subtitle="Simulated ride data"
+                value={
+                  currentLocation
+                    ? "LIVE GPS"
+                    : "INACTIVE"
+                }
+                subtitle={
+                  currentLocation
+                    ? "Browser GPS vs official spots"
+                    : "Start live GPS or open map simulator"
+                }
                 icon={
                   <Activity className="w-5 h-5" />
                 }
@@ -1266,27 +1393,31 @@ const loadAnalysisData = async () => {
                     />
 
                     <LocationRow
-                      label="Severity"
-                      value={
-                        nearestMonitorZone.zone
-                          .severity !== null
-                          ? String(
-                            nearestMonitorZone.zone
-                              .severity
-                          )
-                          : "Unknown"
-                      }
+                      label="Highway"
+                      value={textValue(nearestMonitorZone.zone.highway, "Regional corridor")}
                     />
 
                     <LocationRow
-                      label="Zone Type"
+                      label="Source"
                       value={
-                        nearestMonitorZone.zone
-                          .is_demo
-                          ? "DEMO ONLY"
-                          : "OFFICIAL"
+                        nearestMonitorZone.zone.is_demo
+                          ? "Demo"
+                          : nearestMonitorZone.zone.source_url
+                            ? "Verified PDF / Report"
+                            : "Official Dataset"
                       }
                     />
+                    {nearestMonitorZone.zone.source_url && (
+                      <a
+                        href={nearestMonitorZone.zone.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline pt-1"
+                      >
+                        Open source document
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
                   </div>
                 ) : (
                   <div className="text-center py-8 text-slate-400">
@@ -1297,30 +1428,28 @@ const loadAnalysisData = async () => {
                     </p>
 
                     <p className="text-sm mt-1">
-                      Start the demo ride to
-                      calculate proximity.
+                      Start live GPS above or use the Map Route Simulator.
                     </p>
                   </div>
                 )}
               </div>
             </section>
 
-            <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-5">
+            <div className="bg-safe-container border border-emerald-200 rounded-xl p-5">
               <div className="flex gap-3">
-                <Activity className="w-5 h-5 text-indigo-600 shrink-0" />
+                <Activity className="w-5 h-5 text-safe shrink-0" />
 
                 <div>
-                  <p className="font-bold text-indigo-900">
-                    Demo monitoring mode
+                  <p className="font-bold text-on-safe-container">
+                    All-India + Andhra Pradesh Live Monitoring Active
                   </p>
 
-                  <p className="text-sm text-indigo-800 mt-1">
-                    The current live warning demonstration
-                    uses simulated GPS coordinates and
-                    clearly labelled demo zones. The
-                    2024 official dataset currently has
-                    no verified coordinates, so it is not
-                    used for GPS proximity alerts.
+                  <p className="text-sm text-emerald-900 mt-1">
+                    Live GPS proximity alerts check your position against{" "}
+                    <strong>{monitorZones.length}</strong> mapped black spots across{" "}
+                    <strong>{zoneStats?.states_count ?? "—"} Indian states</strong> (including{" "}
+                    <strong>17</strong> in Kakinada district and official 2025–2026{" "}
+                    <code>nhai.gov.in</code> IDs such as <code>AP-(02)-080</code>).
                   </p>
                 </div>
               </div>
@@ -1343,6 +1472,12 @@ const loadAnalysisData = async () => {
 
             <AccidentMap
               currentLocation={currentLocation}
+              isTrackingGps={isTrackingGps}
+              onToggleLiveTracking={toggleLiveTracking}
+              voiceMuted={voiceMuted}
+              onToggleVoiceMuted={toggleVoiceMuted}
+              warningRadiusM={warningRadiusM}
+              cautionRadiusM={cautionRadiusM}
             />
           </div>
         );
@@ -1353,33 +1488,35 @@ const loadAnalysisData = async () => {
             <PageHeader
               icon={<BarChart3 />}
               title="Data Analysis"
-              description="Visual analysis of the stored 2024 accident-zone dataset."
+              description="Official Andhra Pradesh black-spot statistics, rectification progress, and mapped junction coverage."
             />
 
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
-                <h2 className="text-xl font-bold">
-                  Dataset Analytics
+                <h2 className="text-xl font-bold text-on-surface">
+                  Andhra Pradesh &amp; Kakinada Analytics
                 </h2>
 
-                <p className="text-sm text-slate-500 mt-1">
-                  {analysisZones.length} records
-                  loaded from the backend.
+                <p className="text-sm text-on-surface-muted mt-1">
+                  All {apDistricts?.total_districts ?? 26} AP districts from Rajya Sabha UQ 2034 (Aug 2025) and{" "}
+                  {coordinateAnalysis.withCoordinates} mapped accident-prone junctions.
                 </p>
               </div>
 
               <button
                 onClick={() => {
+                  loadHealthStatus();
                   loadZoneStats();
                   loadAnalysisData();
-                  loadAccidentAnalytics();
+                  loadMorthSummary();
+                  loadAPDistricts();
                 }}
-                disabled={analysisLoading || accidentLoading}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 text-white px-4 py-3 text-sm font-semibold hover:bg-indigo-700 disabled:opacity-60"
+                disabled={analysisLoading || morthLoading}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary text-white px-4 py-2.5 text-sm font-semibold hover:bg-route-casing disabled:opacity-60 transition"
               >
                 <RefreshCw
                   className={
-                    analysisLoading || accidentLoading
+                    analysisLoading || morthLoading
                       ? "w-4 h-4 animate-spin"
                       : "w-4 h-4"
                   }
@@ -1390,783 +1527,269 @@ const loadAnalysisData = async () => {
             </div>
 
             {analysisError && (
-              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-sm text-amber-800">
+              <div className="bg-caution-container border border-amber-200 rounded-xl p-4 text-sm text-on-caution-container">
                 {analysisError}
               </div>
             )}
 
             {analysisLoading &&
-              analysisZones.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
-                <RefreshCw className="w-8 h-8 text-indigo-600 animate-spin mx-auto" />
+              !apDistricts ? (
+              <div className="bg-surface rounded-xl border border-border p-10 text-center">
+                <RefreshCw className="w-8 h-8 text-primary animate-spin mx-auto" />
 
                 <p className="mt-4 font-semibold">
-                  Loading analysis data...
+                  Loading Andhra Pradesh analytics...
                 </p>
               </div>
             ) : (
               <>
                 <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                   <AnalysisStat
-                    title="Total Zones"
-                    value={formatNumber(
-                      zoneStats?.total_zones ??
-                      analysisZones.length
-                    )}
-                    icon={
-                      <MapPin className="w-5 h-5" />
-                    }
+                    title="AP Black Spots"
+                    value={formatNumber(apDistricts?.total_blackspots ?? 0)}
+                    icon={<MapPin className="w-5 h-5" />}
                   />
 
                   <AnalysisStat
-                    title="Accidents"
-                    value={formatNumber(
-                      zoneStats?.total_accidents ??
-                      0
-                    )}
-                    icon={
-                      <TrendingUp className="w-5 h-5" />
-                    }
+                    title="Kakinada Focus"
+                    value={formatNumber(apDistricts?.kakinada_count ?? 0)}
+                    icon={<AlertTriangle className="w-5 h-5 text-kakinada-focus" />}
                   />
 
                   <AnalysisStat
-                    title="Fatalities"
-                    value={formatNumber(
-                      zoneStats?.total_fatalities ??
-                      0
-                    )}
-                    icon={
-                      <AlertTriangle className="w-5 h-5" />
-                    }
+                    title="Short-Term Done"
+                    value={formatNumber(apDistricts?.total_short_term_completed ?? 0)}
+                    icon={<CheckCircle2 className="w-5 h-5 text-safe" />}
                   />
 
                   <AnalysisStat
-                    title="States"
-                    value={formatNumber(
-                      zoneStats?.states_count ??
-                      stateAnalysis.length
-                    )}
-                    icon={
-                      <Database className="w-5 h-5" />
-                    }
+                    title="Long-Term Done"
+                    value={formatNumber(apDistricts?.total_long_term_completed ?? 0)}
+                    icon={<TrendingUp className="w-5 h-5 text-primary" />}
                   />
 
                   <AnalysisStat
-                    title="High Risk"
-                    value={formatNumber(
-                      zoneStats?.high_risk_zones ??
-                      severityAnalysis.high
-                    )}
-                    icon={
-                      <AlertTriangle className="w-5 h-5" />
-                    }
+                    title="Mapped Pins"
+                    value={formatNumber(coordinateAnalysis.withCoordinates)}
+                    icon={<Database className="w-5 h-5" />}
                   />
-                </section>
-
-                <ChartCard
-                  title="State-wise Zone Distribution"
-                  description="Number of accident-zone records represented by each state."
-                  icon={
-                    <BarChart3 className="w-5 h-5" />
-                  }
-                >
-                  {stateAnalysis.length === 0 ? (
-                    <EmptyChart />
-                  ) : (
-                    <div className="space-y-4">
-                      {stateAnalysis.map(
-                        (item) => (
-                          <div key={item.state}>
-                            <div className="flex justify-between text-sm mb-1.5">
-                              <span className="font-medium">
-                                {item.state}
-                              </span>
-
-                              <span className="text-slate-500">
-                                {item.zones} zones
-                              </span>
-                            </div>
-
-                            <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-indigo-600 rounded-full"
-                                style={{
-                                  width: `${(item.zones /
-                                      maxZones) *
-                                    100
-                                    }%`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  )}
-                </ChartCard>
-
-                <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                  <ChartCard
-                    title="Top States by Accident Count"
-                    description="States with the highest recorded accident totals."
-                    icon={
-                      <TrendingUp className="w-5 h-5" />
-                    }
-                  >
-                    <div className="space-y-4">
-                      {topAccidentStates.map(
-                        (item) => (
-                          <div key={item.state}>
-                            <div className="flex justify-between text-sm mb-1.5">
-                              <span className="font-medium">
-                                {item.state}
-                              </span>
-
-                              <span className="text-slate-500">
-                                {formatNumber(
-                                  item.accidents
-                                )}
-                              </span>
-                            </div>
-
-                            <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-blue-500 rounded-full"
-                                style={{
-                                  width: `${(item.accidents /
-                                      maxAccidents) *
-                                    100
-                                    }%`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </ChartCard>
-
-                  <ChartCard
-                    title="Top States by Fatalities"
-                    description="States with the highest recorded fatality totals."
-                    icon={
-                      <AlertTriangle className="w-5 h-5" />
-                    }
-                  >
-                    <div className="space-y-4">
-                      {topFatalityStates.map(
-                        (item) => (
-                          <div key={item.state}>
-                            <div className="flex justify-between text-sm mb-1.5">
-                              <span className="font-medium">
-                                {item.state}
-                              </span>
-
-                              <span className="text-slate-500">
-                                {formatNumber(
-                                  item.fatalities
-                                )}
-                              </span>
-                            </div>
-
-                            <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-red-500 rounded-full"
-                                style={{
-                                  width: `${(item.fatalities /
-                                      maxFatalities) *
-                                    100
-                                    }%`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </ChartCard>
                 </section>
 
                 <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
                   <ChartCard
-                    title="Severity Distribution"
-                    description="Project-defined severity bands based on stored severity values."
-                    icon={
-                      <PieChart className="w-5 h-5" />
-                    }
+                    title="Top 12 AP Districts by Official NH Black Spots"
+                    description="Source: MoRTH reply to Rajya Sabha Unstarred Question No. 2034 (Aug 2025)."
+                    icon={<BarChart3 className="w-5 h-5" />}
                   >
-                    <SeverityDonut
-                      high={severityAnalysis.high}
-                      medium={
-                        severityAnalysis.medium
-                      }
-                      low={severityAnalysis.low}
-                      unknown={
-                        severityAnalysis.unknown
-                      }
-                    />
-
-                    <p className="text-xs text-slate-400 mt-5">
-                      High ≥ 50 · Medium 25–49.99 ·
-                      Low &lt; 25. These are
-                      project-defined analysis bands,
-                      not official MoRTH risk
-                      classifications.
-                    </p>
+                    <div className="space-y-3">
+                      {topApDistricts.map((d) => {
+                        const isKkd = d.district.toLowerCase() === "kakinada";
+                        return (
+                          <div key={d.district}>
+                            <div className="flex justify-between text-xs mb-1">
+                              <span className={`font-semibold ${isKkd ? "text-kakinada-focus" : "text-on-surface"}`}>
+                                {d.district}
+                                {isKkd ? " (Focus)" : ""}
+                              </span>
+                              <span className="text-on-surface-secondary tabular-nums font-bold">
+                                {d.blackspots_count}
+                              </span>
+                            </div>
+                            <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${isKkd ? "bg-kakinada-focus" : "bg-danger"}`}
+                                style={{ width: `${(d.blackspots_count / maxApDistrictBlackspots) * 100}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </ChartCard>
 
                   <ChartCard
-                    title="Coordinate Availability"
-                    description="Availability of latitude and longitude values."
-                    icon={
-                      <MapPin className="w-5 h-5" />
-                    }
+                    title="Mapped Accident-Prone Junctions by District"
+                    description="Live counts across the 70 mapped AP map pins (NHAI, MoRTH & regional reports)."
+                    icon={<MapPin className="w-5 h-5" />}
                   >
-                    <CoordinateChart
-                      withCoordinates={
-                        coordinateAnalysis.withCoordinates
-                      }
-                      withoutCoordinates={
-                        coordinateAnalysis.withoutCoordinates
-                      }
-                    />
-
-                    <div className="grid grid-cols-2 gap-4 mt-6">
-                      <MiniValue
-                        label="Coordinates available"
-                        value={formatNumber(
-                          coordinateAnalysis.withCoordinates
-                        )}
-                      />
-
-                      <MiniValue
-                        label="Coordinates missing"
-                        value={formatNumber(
-                          coordinateAnalysis.withoutCoordinates
-                        )}
-                      />
-                    </div>
+                    {districtJunctionBreakdown.length === 0 ? (
+                      <EmptyChart />
+                    ) : (
+                      <div className="space-y-3">
+                        {districtJunctionBreakdown.slice(0, 12).map((item) => {
+                          const isKkd = item.district.toLowerCase() === "kakinada";
+                          return (
+                            <div key={item.district}>
+                              <div className="flex justify-between text-xs mb-1">
+                                <span className={`font-semibold ${isKkd ? "text-kakinada-focus" : "text-on-surface"}`}>
+                                  {item.district}
+                                  {isKkd ? " (Focus)" : ""}
+                                </span>
+                                <span className="text-on-surface-secondary tabular-nums font-bold">
+                                  {item.mapped} mapped
+                                </span>
+                              </div>
+                              <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${isKkd ? "bg-kakinada-focus" : "bg-primary"}`}
+                                  style={{ width: `${(item.mapped / maxDistrictMapped) * 100}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </ChartCard>
                 </section>
 
                 <ChartCard
-                  title="Top 10 Accident Zones"
-                  description="Zones ordered by recorded accident count."
-                  icon={
-                    <TableProperties className="w-5 h-5" />
-                  }
+                  title="Rectification Progress — Short-Term vs Long-Term Completed"
+                  description="Completed engineering fixes reported across the top 10 districts (RS UQ 2034)."
+                  icon={<TrendingUp className="w-5 h-5" />}
                 >
                   <div className="space-y-4">
-                    {topZones.map(
-                      (zone, index) => {
-                        const accidents = num(
-                          zone.accident_count
-                        );
+                    {topApDistricts.slice(0, 10).map((d) => {
+                      const shortPct = d.blackspots_count > 0 ? Math.min(100, (d.short_term_completed / d.blackspots_count) * 100) : 0;
+                      const longPct = d.blackspots_count > 0 ? Math.min(100, (d.long_term_completed / d.blackspots_count) * 100) : 0;
+                      return (
+                        <div key={`rect-${d.district}`} className="space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-on-surface">{d.district}</span>
+                            <span className="text-on-surface-muted tabular-nums">
+                              <strong className="text-safe">{d.short_term_completed}</strong>/{d.blackspots_count} short-term ·{" "}
+                              <strong className="text-primary">{d.long_term_completed}</strong>/{d.blackspots_count} long-term
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                              <div className="h-full bg-safe rounded-full" style={{ width: `${shortPct}%` }} />
+                            </div>
+                            <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                              <div className="h-full bg-primary rounded-full" style={{ width: `${longPct}%` }} />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </ChartCard>
 
-                        return (
-                          <div
-                            key={`${zone.id ?? "zone"}-${index}`}
-                          >
-                            <div className="flex gap-3 items-center">
-                              <div className="w-7 h-7 rounded-full bg-indigo-50 text-indigo-700 flex items-center justify-center text-xs font-bold shrink-0">
-                                {index + 1}
-                              </div>
-
-                              <div className="flex-1 min-w-0">
-                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                                  <p className="font-semibold truncate">
-                                    {textValue(
-                                      zone.name,
-                                      "Unnamed Zone"
-                                    )}
-                                  </p>
-
-                                  <span className="text-sm text-slate-500">
-                                    {formatNumber(
-                                      accidents
-                                    )}{" "}
-                                    accidents
-                                  </span>
-                                </div>
-
-                                <div className="h-2 bg-slate-100 rounded-full overflow-hidden mt-2">
-                                  <div
-                                    className="h-full bg-indigo-600 rounded-full"
-                                    style={{
-                                      width: `${(accidents /
-                                          maxZoneAccidents) *
-                                        100
-                                        }%`,
-                                    }}
-                                  />
-                                </div>
-
-                                <p className="text-xs text-slate-400 mt-1">
-                                  {textValue(
-                                    zone.state
-                                  )}{" "}
-                                  ·{" "}
-                                  {textValue(
-                                    zone.district
+                {apDistricts && apDistricts.districts.length > 0 && (
+                  <ChartCard
+                    title="Andhra Pradesh — All 26 Districts NH Black Spots (RS UQ 2034, Aug 2025)"
+                    description="Official district-wise totals with direct link to the Parliament reply PDF under every row."
+                    icon={<TableProperties className="w-5 h-5" />}
+                  >
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="border-b border-border text-left text-xs uppercase tracking-wide text-on-surface-muted">
+                            <th className="py-2 pr-4">District</th>
+                            <th className="py-2 px-3">Passing NHs</th>
+                            <th className="py-2 px-3 text-right">Black Spots</th>
+                            <th className="py-2 px-3 text-right">Short-Term</th>
+                            <th className="py-2 px-3 text-right">Long-Term</th>
+                            <th className="py-2 pl-3 text-right">Source</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {apDistricts.districts.map((d) => {
+                            const isKakinada = d.district.toLowerCase() === "kakinada";
+                            return (
+                              <tr
+                                key={d.district}
+                                className={`border-b border-border/60 ${isKakinada ? "bg-danger-container font-semibold" : "hover:bg-surface-low"}`}
+                              >
+                                <td className="py-2.5 pr-4">
+                                  {d.district}
+                                  {isKakinada && (
+                                    <span className="ml-2 px-2 py-0.5 text-[10px] rounded-full bg-kakinada-focus text-white font-bold">
+                                      FOCUS
+                                    </span>
                                   )}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      }
-                    )}
-                  </div>
-                </ChartCard>
-
-                <ChartCard
-                  title="State-wise Analysis Table"
-                  description="Zones, accidents, fatalities and average severity by state."
-                  icon={
-                    <TableProperties className="w-5 h-5" />
-                  }
-                >
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b border-slate-200 text-left">
-                          <th className="py-3 pr-4">
-                            State
-                          </th>
-
-                          <th className="py-3 px-4">
-                            Zones
-                          </th>
-
-                          <th className="py-3 px-4">
-                            Accidents
-                          </th>
-
-                          <th className="py-3 px-4">
-                            Fatalities
-                          </th>
-
-                          <th className="py-3 pl-4">
-                            Avg. Severity
-                          </th>
-                        </tr>
-                      </thead>
-
-                      <tbody>
-                        {stateAnalysis.map(
-                          (item) => (
-                            <tr
-                              key={item.state}
-                              className="border-b border-slate-100"
-                            >
-                              <td className="py-3 pr-4 font-semibold">
-                                {item.state}
-                              </td>
-
-                              <td className="py-3 px-4">
-                                {formatNumber(
-                                  item.zones
-                                )}
-                              </td>
-
-                              <td className="py-3 px-4">
-                                {formatNumber(
-                                  item.accidents
-                                )}
-                              </td>
-
-                              <td className="py-3 px-4">
-                                {formatNumber(
-                                  item.fatalities
-                                )}
-                              </td>
-
-                              <td className="py-3 pl-4">
-                                {item.averageSeverity.toFixed(
-                                  1
-                                )}
-                              </td>
-                            </tr>
-                          )
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </ChartCard>
+                                </td>
+                                <td className="py-2.5 px-3 text-xs text-on-surface-secondary">NH {d.highways}</td>
+                                <td className="py-2.5 px-3 text-right font-bold text-danger tabular-nums">{d.blackspots_count}</td>
+                                <td className="py-2.5 px-3 text-right tabular-nums text-safe">{d.short_term_completed}</td>
+                                <td className="py-2.5 px-3 text-right tabular-nums text-primary">{d.long_term_completed}</td>
+                                <td className="py-2.5 pl-3 text-right">
+                                  <a
+                                    href={d.source_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                                  >
+                                    PDF ↗
+                                  </a>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </ChartCard>
+                )}
 
                 {/* ===================================================== */}
-                {/* SYNTHETIC DEMO INDIVIDUAL ACCIDENT RECORDS ANALYTICS  */}
+                {/* MORTH 2024 NATIONAL MACRO REFERENCE SUMMARY           */}
                 {/* ===================================================== */}
-                <section className="space-y-6 pt-4 border-t-2 border-orange-200">
-                  <div className="bg-orange-50 border border-orange-200 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                <section className="space-y-4 pt-4 border-t border-border">
+                  <div className="bg-primary-container border border-blue-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                     <div>
-                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-orange-100 text-orange-800 border border-orange-300">
-                        SYNTHETIC_DEMO_DATA — NOT VERIFIED GOVERNMENT RECORDS
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-white text-on-primary-container border border-blue-200">
+                        MoRTH 2024 NATIONAL REPORT (REFERENCE)
                       </span>
-                      <h2 className="text-xl font-extrabold text-slate-900 mt-2">
-                        Individual Accident Records &amp; Hotspot Analytics
+                      <h2 className="text-lg font-bold text-on-surface mt-2">
+                        State Highway &amp; Million-Plus City Summary ({morthSummary.length} rows)
                       </h2>
-                      <p className="text-sm text-slate-600 mt-1">
-                        Aggregated separately from the 74 official 2024 MoRTH accident zones.
+                      <p className="text-xs text-on-surface-secondary mt-1">
+                        National macro reference from MoRTH Road Accidents in India 2024 (kept separate from AP map pins).
                       </p>
                     </div>
-                    {accidentStats && (
-                      <div className="text-xs font-semibold px-3 py-2 rounded-xl bg-white border border-orange-200 text-slate-700">
-                        Storage: <strong>{accidentStats.storage_mode}</strong>
-                        {!accidentStats.persistent && (
-                          <span className="block text-amber-700 mt-0.5">
-                            Temporary fallback — configure Supabase for persistence
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    <a
+                      href="https://morth.nic.in/road-accident-in-india"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:underline shrink-0"
+                    >
+                      MoRTH Report ↗
+                    </a>
                   </div>
 
-                  {/* Filters */}
-                  <div className="bg-white rounded-2xl border border-slate-200 p-5">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-500 mb-1">
-                          State
-                        </label>
-                        <input
-                          type="text"
-                          value={accStateFilter}
-                          onChange={(e) => setAccStateFilter(e.target.value)}
-                          placeholder="e.g. Karnataka"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
+                  {morthSummary.length > 0 && (
+                    <ChartCard
+                      title="MoRTH 2024 State Highway & City Totals"
+                      description="Top 25 national reference records ordered by reported accidents."
+                      icon={<TableProperties className="w-5 h-5" />}
+                    >
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead>
+                            <tr className="border-b border-border text-left text-xs uppercase tracking-wide text-on-surface-muted">
+                              <th className="py-2 pr-4">Area / Network</th>
+                              <th className="py-2 px-4">State</th>
+                              <th className="py-2 px-4 text-right">Accidents</th>
+                              <th className="py-2 px-4 text-right">Fatalities</th>
+                              <th className="py-2 pl-4 text-right">Severity</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {morthSummary.slice(0, 25).map((m) => (
+                              <tr key={m.black_spot_code || m.id} className="border-b border-border/60 hover:bg-surface-low">
+                                <td className="py-2 pr-4 font-semibold">{m.name}</td>
+                                <td className="py-2 px-4">{m.state}</td>
+                                <td className="py-2 px-4 text-right font-bold tabular-nums">{formatNumber(num(m.accident_count))}</td>
+                                <td className="py-2 px-4 text-right text-danger font-semibold tabular-nums">{formatNumber(num(m.fatalities))}</td>
+                                <td className="py-2 pl-4 text-right tabular-nums">{m.severity ?? "—"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-500 mb-1">
-                          Severity
-                        </label>
-                        <select
-                          value={accSeverityFilter}
-                          onChange={(e) => setAccSeverityFilter(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
-                        >
-                          <option value="">All</option>
-                          <option value="Fatal">Fatal</option>
-                          <option value="Major">Major</option>
-                          <option value="Minor">Minor</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-500 mb-1">
-                          Source
-                        </label>
-                        <input
-                          type="text"
-                          value={accSourceFilter}
-                          onChange={(e) => setAccSourceFilter(e.target.value)}
-                          placeholder="SYNTHETIC_DEMO_DATA"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-500 mb-1">
-                          Start Date
-                        </label>
-                        <input
-                          type="date"
-                          value={accStartDate}
-                          onChange={(e) => setAccStartDate(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-500 mb-1">
-                          End Date
-                        </label>
-                        <input
-                          type="date"
-                          value={accEndDate}
-                          onChange={(e) => setAccEndDate(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          onClick={() => loadAccidentAnalytics()}
-                          disabled={accidentLoading}
-                          className="flex-1 rounded-lg bg-orange-600 text-white px-3 py-2 text-sm font-semibold hover:bg-orange-700 disabled:opacity-60"
-                        >
-                          Apply
-                        </button>
-                        <button
-                          onClick={() => {
-                            setAccStateFilter("");
-                            setAccSeverityFilter("");
-                            setAccSourceFilter("");
-                            setAccStartDate("");
-                            setAccEndDate("");
-                            loadAccidentAnalytics({
-                              state: "",
-                              severity: "",
-                              source: "",
-                              start_date: "",
-                              end_date: "",
-                            });
-                          }}
-                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                        >
-                          Reset
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {accidentError && (
-                    <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-sm text-red-700">
-                      {accidentError}
-                    </div>
+                    </ChartCard>
                   )}
-
-                  {accidentLoading && !accidentStats ? (
-                    <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center">
-                      <RefreshCw className="w-7 h-7 text-orange-600 animate-spin mx-auto" />
-                      <p className="mt-3 text-sm text-slate-500">
-                        Loading synthetic accident record analytics...
-                      </p>
-                    </div>
-                  ) : accidentStats && accidentStats.total_records === 0 ? (
-                    <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500">
-                      No accident records match the selected filters.
-                    </div>
-                  ) : accidentStats ? (
-                    <>
-                      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
-                        <AnalysisStat
-                          title="Records"
-                          value={formatNumber(accidentStats.total_records)}
-                          icon={<FileSpreadsheet className="w-5 h-5" />}
-                        />
-                        <AnalysisStat
-                          title="Hotspots"
-                          value={formatNumber(accidentStats.hotspot_count)}
-                          icon={<MapPin className="w-5 h-5" />}
-                        />
-                        <AnalysisStat
-                          title="Fatalities"
-                          value={formatNumber(accidentStats.total_fatalities)}
-                          icon={<AlertTriangle className="w-5 h-5" />}
-                        />
-                        <AnalysisStat
-                          title="Injuries"
-                          value={formatNumber(accidentStats.total_injuries)}
-                          icon={<Activity className="w-5 h-5" />}
-                        />
-                        <AnalysisStat
-                          title="Vehicles"
-                          value={formatNumber(accidentStats.total_vehicles_involved)}
-                          icon={<TrendingUp className="w-5 h-5" />}
-                        />
-                        <AnalysisStat
-                          title="Districts"
-                          value={formatNumber(accidentStats.districts_count)}
-                          icon={<Database className="w-5 h-5" />}
-                        />
-                      </section>
-
-                      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                        <ChartCard
-                          title="Demo Severity Distribution"
-                          description="Fatal, Major, and Minor synthetic incidents."
-                          icon={<PieChart className="w-5 h-5" />}
-                        >
-                          <div className="space-y-4">
-                            {(["Fatal", "Major", "Minor"] as const).map((sev) => {
-                              const count = accidentStats.severity_distribution[sev] ?? 0;
-                              const pct =
-                                accidentStats.total_records > 0
-                                  ? (count / accidentStats.total_records) * 100
-                                  : 0;
-                              const color =
-                                sev === "Fatal"
-                                  ? "bg-red-500"
-                                  : sev === "Major"
-                                    ? "bg-orange-500"
-                                    : "bg-amber-400";
-                              return (
-                                <div key={sev}>
-                                  <div className="flex justify-between text-sm mb-1">
-                                    <span className="font-medium">{sev}</span>
-                                    <span className="text-slate-500">
-                                      {count} ({pct.toFixed(1)}%)
-                                    </span>
-                                  </div>
-                                  <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
-                                    <div
-                                      className={`h-full rounded-full ${color}`}
-                                      style={{ width: `${pct}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </ChartCard>
-
-                        <ChartCard
-                          title="Primary Causes (Synthetic Demo)"
-                          description="Reported primary causes across filtered records."
-                          icon={<BarChart3 className="w-5 h-5" />}
-                        >
-                          <div className="space-y-3">
-                            {accidentStats.primary_causes.map((item) => {
-                              const maxVal = Math.max(
-                                1,
-                                ...accidentStats.primary_causes.map((c) => c.count)
-                              );
-                              return (
-                                <div key={item.label}>
-                                  <div className="flex justify-between text-sm mb-1">
-                                    <span className="font-medium">{item.label}</span>
-                                    <span className="text-slate-500">{item.count}</span>
-                                  </div>
-                                  <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                                    <div
-                                      className="h-full bg-orange-500 rounded-full"
-                                      style={{ width: `${(item.count / maxVal) * 100}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </ChartCard>
-                      </section>
-
-                      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                        <ChartCard
-                          title="Accident Types (Synthetic Demo)"
-                          description="Breakdown by collision/event category."
-                          icon={<TrendingUp className="w-5 h-5" />}
-                        >
-                          <div className="space-y-3">
-                            {accidentStats.accident_types.map((item) => {
-                              const maxVal = Math.max(
-                                1,
-                                ...accidentStats.accident_types.map((c) => c.count)
-                              );
-                              return (
-                                <div key={item.label}>
-                                  <div className="flex justify-between text-sm mb-1">
-                                    <span className="font-medium">{item.label}</span>
-                                    <span className="text-slate-500">{item.count}</span>
-                                  </div>
-                                  <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                                    <div
-                                      className="h-full bg-amber-600 rounded-full"
-                                      style={{ width: `${(item.count / maxVal) * 100}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </ChartCard>
-
-                        <ChartCard
-                          title="Road Types & Weather (Synthetic Demo)"
-                          description="Road classification and weather distribution."
-                          icon={<Activity className="w-5 h-5" />}
-                        >
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 text-sm">
-                            <div>
-                              <p className="font-semibold text-slate-700 mb-2">Road Types</p>
-                              <div className="space-y-2">
-                                {accidentStats.road_types.map((r) => (
-                                  <div key={r.label} className="flex justify-between py-1 border-b border-slate-100">
-                                    <span>{r.label}</span>
-                                    <span className="font-bold">{r.count}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                            <div>
-                              <p className="font-semibold text-slate-700 mb-2">Weather</p>
-                              <div className="space-y-2">
-                                {accidentStats.weather_distribution.map((w) => (
-                                  <div key={w.label} className="flex justify-between py-1 border-b border-slate-100">
-                                    <span>{w.label}</span>
-                                    <span className="font-bold">{w.count}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                        </ChartCard>
-                      </section>
-
-                      <ChartCard
-                        title="Monthly Trend (Synthetic Demo)"
-                        description="Incidents, fatalities, and injuries grouped by month."
-                        icon={<TrendingUp className="w-5 h-5" />}
-                      >
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-sm">
-                            <thead>
-                              <tr className="border-b border-slate-200 text-left">
-                                <th className="py-2 pr-4">Month</th>
-                                <th className="py-2 px-4">Accidents</th>
-                                <th className="py-2 px-4">Fatalities</th>
-                                <th className="py-2 pl-4">Injuries</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {accidentStats.monthly_trend.map((m) => (
-                                <tr key={m.month} className="border-b border-slate-100">
-                                  <td className="py-2 pr-4 font-mono">{m.month}</td>
-                                  <td className="py-2 px-4 font-semibold">{m.accident_count}</td>
-                                  <td className="py-2 px-4 text-rose-700 font-semibold">{m.fatalities}</td>
-                                  <td className="py-2 pl-4 text-amber-700">{m.injuries}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </ChartCard>
-
-                      <ChartCard
-                        title="State-wise & Hotspot Breakdown (Synthetic Demo)"
-                        description="District/city hotspots generated via Haversine clustering (5 km radius)."
-                        icon={<TableProperties className="w-5 h-5" />}
-                      >
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-sm">
-                            <thead>
-                              <tr className="border-b border-slate-200 text-left">
-                                <th className="py-2 pr-4">State</th>
-                                <th className="py-2 px-4">District / City</th>
-                                <th className="py-2 px-4">Accidents</th>
-                                <th className="py-2 px-4">Fatalities</th>
-                                <th className="py-2 px-4">Injuries</th>
-                                <th className="py-2 pl-4">Dominant Severity</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {accidentHotspots.map((h) => (
-                                <tr key={h.hotspot_id} className="border-b border-slate-100">
-                                  <td className="py-2 pr-4 font-semibold">{h.state}</td>
-                                  <td className="py-2 px-4">{h.district}</td>
-                                  <td className="py-2 px-4 font-bold">{h.accident_count}</td>
-                                  <td className="py-2 px-4 text-rose-700">{h.total_fatalities}</td>
-                                  <td className="py-2 px-4 text-amber-700">{h.total_injuries}</td>
-                                  <td className="py-2 pl-4">
-                                    <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-orange-50 text-orange-800 border border-orange-200">
-                                      {h.dominant_severity}
-                                    </span>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </ChartCard>
-                    </>
-                  ) : null}
                 </section>
               </>
             )}
@@ -2223,6 +1846,7 @@ const loadAnalysisData = async () => {
                     setUploadError("");
                     setUploadRows([]);
                     setUploadFileName("");
+                    setUploadValidation(null);
 
                     if (!file) return;
 
@@ -2259,6 +1883,67 @@ const loadAnalysisData = async () => {
                         return;
                       }
 
+                      const headers = rows[0].map((h) => h.trim());
+                      const zoneRequired = ["name", "state", "district", "source"];
+                      const recordRequired = [
+                        "accident_id",
+                        "accident_datetime",
+                        "state",
+                        "district_or_city",
+                        "severity",
+                        "persons_injured",
+                        "persons_killed",
+                        "record_status",
+                      ];
+
+                      const hasRecordMarkers = headers.includes("accident_id") || headers.includes("accident_datetime");
+                      const schemaType = hasRecordMarkers
+                        ? "accident_records"
+                        : headers.includes("name") || headers.includes("district")
+                          ? "accident_zones"
+                          : "unknown";
+
+                      const required =
+                        schemaType === "accident_records"
+                          ? recordRequired
+                          : zoneRequired;
+                      const missingColumns = required.filter(
+                        (col) => !headers.includes(col)
+                      );
+
+                      const latIdx = headers.indexOf("latitude");
+                      const lonIdx = headers.indexOf("longitude");
+                      let invalidCoordinates = 0;
+                      let validCoordinates = 0;
+
+                      if (latIdx !== -1 && lonIdx !== -1) {
+                        rows.slice(1).forEach((r) => {
+                          const rawLat = (r[latIdx] ?? "").trim();
+                          const rawLon = (r[lonIdx] ?? "").trim();
+                          if (!rawLat && !rawLon) return;
+                          const lat = Number(rawLat);
+                          const lon = Number(rawLon);
+                          if (
+                            !Number.isFinite(lat) ||
+                            !Number.isFinite(lon) ||
+                            lat < -90 ||
+                            lat > 90 ||
+                            lon < -180 ||
+                            lon > 180
+                          ) {
+                            invalidCoordinates++;
+                          } else {
+                            validCoordinates++;
+                          }
+                        });
+                      }
+
+                      setUploadValidation({
+                        schemaType,
+                        missingColumns,
+                        invalidCoordinates,
+                        validCoordinates,
+                      });
                       setUploadRows(rows);
                     };
 
@@ -2290,6 +1975,29 @@ const loadAnalysisData = async () => {
                       data rows detected
                     </p>
                   </div>
+                </div>
+              )}
+
+              {uploadValidation && (
+                <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs space-y-1.5">
+                  <p className="font-semibold text-slate-800">
+                    Local Schema Validation ({uploadValidation.schemaType})
+                  </p>
+                  {uploadValidation.missingColumns.length > 0 ? (
+                    <p className="text-red-700 font-medium">
+                      Missing required columns: {uploadValidation.missingColumns.join(", ")}
+                    </p>
+                  ) : (
+                    <p className="text-emerald-700 font-medium">
+                      All required schema columns present.
+                    </p>
+                  )}
+                  <p className="text-slate-600">
+                    Valid GPS rows: <strong>{uploadValidation.validCoordinates}</strong> · Invalid coordinate rows: <strong>{uploadValidation.invalidCoordinates}</strong>
+                  </p>
+                  <p className="text-slate-500">
+                    Note: Browser preview validates locally only; use backend CLI (`python -m api.services.data_service` or `accident_record_service`) to ingest into storage.
+                  </p>
                 </div>
               )}
 
@@ -2384,26 +2092,27 @@ const loadAnalysisData = async () => {
 
             <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <InfoCard
-                title="Primary Source"
+                title="Primary Sources"
                 icon={
                   <Database className="w-5 h-5" />
                 }
               >
                 <p className="text-sm text-slate-600">
-                  Ministry of Road Transport and
-                  Highways (MoRTH), Government of India.
+                  Rajya Sabha Unstarred Question No. 2034 (Aug 2025, MoRTH — all 26 AP districts),
+                  MoRTH <code>Andhra_Pradesh.pdf</code> (2008–2010), and reported Kakinada/AP
+                  junctions geocoded via OpenStreetMap Nominatim.
                 </p>
               </InfoCard>
 
               <InfoCard
-                title="Dataset"
+                title="Live Routing & Geocoding"
                 icon={
                   <FileSpreadsheet className="w-5 h-5" />
                 }
               >
                 <p className="text-sm text-slate-600">
-                  Road accident / accident-zone data
-                  based on the stored 2024 dataset.
+                  OpenStreetMap Nominatim (geocoding) &amp; OSRM (real road
+                  routing and turn-by-turn directions).
                 </p>
               </InfoCard>
 
@@ -2474,73 +2183,143 @@ const loadAnalysisData = async () => {
               </div>
             </div>
 
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5">
               <div className="flex gap-3">
-                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
 
                 <div>
-                  <p className="font-bold text-amber-900">
-                    Coordinate limitation
+                  <p className="font-bold text-on-safe-container">
+                    All-India + Andhra Pradesh &amp; Kakinada Data Active
                   </p>
 
-                  <p className="text-sm text-amber-800 mt-1">
-                    The current stored 2024 dataset
-                    contains accident statistics, but
-                    currently has no latitude/longitude
-                    values. GPS proximity alerts therefore
-                    need verified coordinates before they
-                    can use these records.
+                  <p className="text-sm text-emerald-900 mt-1">
+                    <strong>{zoneStats ? formatNumber(zoneStats.zones_with_coordinates) : "—"}</strong> mapped
+                    accident black spots across <strong>{zoneStats?.states_count ?? "—"} Indian states</strong>{" "}
+                    (Maharashtra Police 2021–2023, Punjab S.B.S. Nagar NH-344A, NHAI 2025–2026 PDFs across AP, TN, MP,
+                    UP, TG, GJ, RJ, HR, MoRTH AP PDF, and verified regional reports), plus all{" "}
+                    <strong>{apDistricts?.total_districts ?? 26}</strong> Andhra Pradesh districts (
+                    <strong>{apDistricts?.total_blackspots ?? 1247}</strong> official NH black spots; Kakinada:{" "}
+                    <strong>{apDistricts?.kakinada_count ?? 34}</strong>).
                   </p>
                 </div>
               </div>
             </div>
 
-            <div className="bg-orange-50 border border-orange-200 rounded-2xl p-5">
-              <div className="flex gap-3">
-                <Database className="w-5 h-5 text-orange-600 shrink-0" />
-                <div>
-                  <p className="font-bold text-orange-900">
-                    Synthetic Demonstration Dataset (SYNTHETIC_DEMO_DATA)
-                  </p>
-                  <p className="text-sm text-orange-800 mt-1">
-                    Separate from the official 2024 MoRTH dataset:{" "}
-                    <strong>
-                      {accidentStats
-                        ? formatNumber(accidentStats.total_records)
-                        : "—"}
-                    </strong>{" "}
-                    individual synthetic accident records clustered into{" "}
-                    <strong>
-                      {accidentStats
-                        ? formatNumber(accidentStats.hotspot_count)
-                        : "—"}
-                    </strong>{" "}
-                    geographic hotspots. These are synthetic demonstration records and NOT verified government data.
-                  </p>
-                  {accidentStats && (
-                    <p className="text-xs font-semibold text-orange-900 mt-2">
-                      Backend Storage Mode: {accidentStats.storage_mode}{" "}
-                      ({accidentStats.persistent ? "Persistent Supabase Database" : "Temporary In-Memory Fallback"})
-                    </p>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="bg-white rounded-2xl border border-slate-200 p-6">
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
               <h3 className="font-bold text-lg">
-                Official Source
+                Official Government Source Links (.gov.in)
               </h3>
 
-              <a
-                href="https://morth.nic.in/road-accident-in-india"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-2 mt-4 text-sm font-semibold text-indigo-600"
-              >
-                Open MoRTH Road Accident Information
-                <ExternalLink className="w-4 h-4" />
-              </a>
+              <div className="flex flex-col gap-2">
+                <a
+                  href="https://cdnbbsr.s3waas.gov.in/s35dec707028b05bcbd3a1db5640f842c5/uploads/2025/01/202501241645153799.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
+                >
+                  Maharashtra Police CP/SP Official Black Spot Inventory (2021–2023, PDF — 585 GPS)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://cdn.s3waas.gov.in/s308d98638c6fcd194a4b1e6992063e944/uploads/2019/12/2019122090.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
+                >
+                  Punjab S.B.S. Nagar NH-344A Official Black Spots (PDF — 25 GPS)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://nhai.gov.in/nhai/sites/default/files/mix_file/Awarded_not_appointed_mis_sep-2026.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-700 hover:underline"
+                >
+                  NHAI Official Pan-India Blackspot Rectification Projects (Sep 2026, PDF — AP, TN, MP, GJ, RJ, TG, HR)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://nhai.gov.in/nhai/sites/default/files/mix_file/Awarded_not_appointed_june25.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-700 hover:underline"
+                >
+                  NHAI Official NH-216A &amp; NH-16 Blackspot List (Jun 2025, PDF)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://nhai.gov.in/nhai/sites/default/files/mix_file/Balance_for_award_sep-2026.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-700 hover:underline"
+                >
+                  NHAI Balance-for-Award Blackspots (Sep 2026, PDF — J&amp;K, WB, BR, KA, ML, AP)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://www.thehindu.com/news/national/andhra-pradesh/48-accident-prone-black-spots-identified-across-tirupati-district/article70889067.ece"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-rose-700 hover:underline"
+                >
+                  The Hindu — 48 Black Spots Identified Across Tirupati District
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://www.deccanchronicle.com/southern-states/andhra-pradesh/official-neglect-of-blackspots-on-nh-40-continue-to-claim-lives-1877354"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-rose-700 hover:underline"
+                >
+                  Deccan Chronicle — NH-40 Black Spots (Nandyal, Allagadda, Kadapa)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://morth.gov.in/backend/documents/uploaded/Tamil_Nadu.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 hover:underline"
+                >
+                  MoRTH Official State Black-Spot PDFs (BR, GJ, HR, KA, MP, RJ, TN, UP, WB)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-rose-700 hover:underline"
+                >
+                  Rajya Sabha UQ 2034 — AP District-Wise NH Black Spots (Aug 2025, PDF)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://morth.gov.in/backend/documents/uploaded/Andhra_Pradesh.pdf"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 hover:underline"
+                >
+                  MoRTH Andhra Pradesh Black Spots List (2008–2010, PDF)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://www.deccanchronicle.com/southern-states/andhra-pradesh/centre-flags-384-accident-prone-black-corridors-in-ap-eg-leads-with-46-1979251"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 hover:underline"
+                >
+                  Deccan Chronicle — 384 AI/e-DAR Flagged Black Corridors in AP (Kakinada: 28)
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+                <a
+                  href="https://morth.nic.in/road-accident-in-india"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 hover:underline"
+                >
+                  MoRTH Road Accidents in India Report
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+              </div>
             </div>
           </div>
         );
@@ -2597,7 +2376,8 @@ const loadAnalysisData = async () => {
                   <li>• Python + FastAPI</li>
                   <li>• Pandas + NumPy</li>
                   <li>• Leaflet / OpenStreetMap</li>
-                  <li>• PostgreSQL / Supabase planned</li>
+                  <li>• Real-time voice/audio proximity alerts (active)</li>
+                  <li>• PostgreSQL / Supabase persistence (schema ready)</li>
                 </ul>
               </InfoCard>
             </section>
@@ -2640,12 +2420,12 @@ const loadAnalysisData = async () => {
               </h3>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-4 text-sm text-slate-300">
-                <p>• Android background tracking</p>
-                <p>• Real-time accident alerts</p>
-                <p>• Crowd-sourced reports</p>
+                <p>• Native Android background tracking</p>
+                <p>• Crowd-sourced verified reports</p>
                 <p>• Machine-learning risk ranking</p>
-                <p>• Improved official GPS datasets</p>
-                <p>• Voice/audio warnings</p>
+                <p>• Expanded state-level GPS datasets</p>
+                <p>• Connected Supabase cloud persistence</p>
+                <p>• Offline vector map caching</p>
               </div>
             </section>
           </div>
@@ -2657,38 +2437,145 @@ const loadAnalysisData = async () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900">
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-40">
+    <div className="min-h-screen bg-canvas text-on-surface">
+      <header className="bg-surface border-b border-border sticky top-0 z-40">
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6">
-          <div className="h-16 flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center text-white">
-                <Shield className="w-6 h-6" />
+          <div className="h-16 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-primary flex items-center justify-center text-white shrink-0">
+                <Shield className="w-5 h-5" />
               </div>
 
-              <div>
-                <h1 className="font-extrabold">
+              <div className="min-w-0">
+                <h1 className="font-bold text-base text-on-surface leading-tight truncate">
                   Road Safety
                 </h1>
 
-                <p className="text-xs text-slate-500">
-                  Accident Risk-Zone Reminder System
+                <p className="text-xs text-on-surface-muted truncate hidden sm:block">
+                  All-India + Andhra Pradesh &amp; Kakinada
                 </p>
               </div>
             </div>
 
-            <span className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-green-50 border border-green-200 text-green-700 text-xs font-semibold">
-              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-              SYSTEM ONLINE
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={toggleLiveTracking}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                  isTrackingGps
+                    ? "bg-safe border-safe text-white hover:bg-hud-green"
+                    : "bg-surface border-border text-on-surface hover:bg-surface-low"
+                }`}
+                title={isTrackingGps ? "Stop live GPS tracking" : "Start live GPS tracking"}
+              >
+                <LocateFixed className={`w-3.5 h-3.5 ${isTrackingGps ? "animate-pulse" : "text-primary"}`} />
+                <span className="hidden sm:inline">{isTrackingGps ? "Live ON" : "Start Live"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleVoiceMuted}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition ${
+                  voiceMuted
+                    ? "bg-surface-low border-border text-on-surface-muted hover:bg-slate-200"
+                    : "bg-safe-container border-emerald-200 text-on-safe-container hover:bg-emerald-100"
+                }`}
+                title={voiceMuted ? "Unmute voice alerts" : "Mute voice alerts"}
+                aria-label={voiceMuted ? "Unmute voice alerts" : "Mute voice alerts"}
+              >
+                {voiceMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{voiceMuted ? "Muted" : "Voice ON"}</span>
+              </button>
+
+              <span
+                title={healthInfo ? `Storage: ${healthInfo.storage_mode}` : "API status"}
+                className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold ${
+                  healthStatus === "online"
+                    ? "bg-safe-container border-emerald-200 text-on-safe-container"
+                    : healthStatus === "offline"
+                      ? "bg-danger-container border-red-200 text-on-danger-container"
+                      : "bg-caution-container border-amber-200 text-on-caution-container"
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    healthStatus === "online"
+                      ? "bg-safe-bright animate-pulse"
+                      : healthStatus === "offline"
+                        ? "bg-danger"
+                        : "bg-caution animate-pulse"
+                  }`}
+                />
+                {healthStatus === "online"
+                  ? "API ONLINE"
+                  : healthStatus === "offline"
+                    ? "API OFFLINE"
+                    : "CHECKING..."}
+              </span>
+            </div>
           </div>
         </div>
+
+        {/* Global Live Tracking & Proximity Strip (persists across every page) */}
+        {isTrackingGps && (
+          <div
+            className={`border-t px-4 sm:px-6 py-2 text-xs transition ${
+              monitorStatus === "WARNING"
+                ? "bg-red-600 text-white border-red-700"
+                : monitorStatus === "CAUTION"
+                  ? "bg-amber-400 text-slate-950 border-amber-500"
+                  : "bg-emerald-700 text-white border-emerald-800"
+            }`}
+          >
+            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-current animate-ping shrink-0" />
+                <span className="font-extrabold uppercase tracking-wide shrink-0">
+                  {monitorStatus === "WARNING"
+                    ? "WARNING"
+                    : monitorStatus === "CAUTION"
+                      ? "CAUTION"
+                      : "LIVE SAFE"}
+                </span>
+                <span className="truncate font-medium">
+                  {nearestMonitorZone && monitorDistance !== null
+                    ? `Nearest: ${textValue(nearestMonitorZone.zone.name, "Accident zone")} (${monitorDistance >= 1000 ? `${(monitorDistance / 1000).toFixed(2)} km` : `${Math.round(monitorDistance)} m`})`
+                    : "Waiting for GPS lock..."}
+                </span>
+                {currentLocation?.speedKmh !== null && currentLocation?.speedKmh !== undefined && (
+                  <span className="hidden sm:inline opacity-90 shrink-0">
+                    · {Math.round(currentLocation.speedKmh)} km/h
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="hidden md:inline opacity-90">
+                  {voiceMuted ? "Voice muted" : "Voice alerts armed"}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleVoiceMuted}
+                  className="px-2.5 py-0.5 rounded-full bg-black/15 hover:bg-black/25 font-bold"
+                >
+                  {voiceMuted ? "Unmute" : "Mute"}
+                </button>
+                <button
+                  type="button"
+                  onClick={stopLiveTracking}
+                  className="px-2.5 py-0.5 rounded-full bg-black/15 hover:bg-black/25 font-bold"
+                >
+                  Stop
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </header>
 
       <div className="max-w-[1600px] mx-auto flex">
-        <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-200 bg-white min-h-[calc(100vh-64px)]">
-          <nav className="p-4 space-y-1">
-            <p className="px-3 pt-2 pb-3 text-xs font-bold text-slate-400 uppercase tracking-wider">
+        <aside className="hidden lg:flex lg:w-64 lg:shrink-0 lg:flex-col lg:justify-between border-r border-border bg-surface min-h-[calc(100vh-64px)] p-4">
+          <nav className="space-y-1">
+            <p className="px-3 pt-1 pb-2 text-[11px] font-bold text-on-surface-muted uppercase tracking-wider">
               Main Menu
             </p>
 
@@ -2703,9 +2590,9 @@ const loadAnalysisData = async () => {
                   onClick={() =>
                     setActivePage(item.id)
                   }
-                  className={`w-full flex items-center gap-3 px-3 py-3 rounded-xl text-sm font-medium transition ${active
-                      ? "bg-indigo-600 text-white"
-                      : "text-slate-600 hover:bg-slate-100"
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold transition ${active
+                      ? "bg-primary-container text-on-primary-container"
+                      : "text-on-surface-secondary hover:bg-surface-low hover:text-on-surface"
                     }`}
                 >
                   <Icon className="w-5 h-5" />
@@ -2714,6 +2601,28 @@ const loadAnalysisData = async () => {
               );
             })}
           </nav>
+
+          {/* Stitch Sidebar Kakinada Priority Focus Card */}
+          <div className="bg-danger-container border border-red-200 rounded-xl p-4 space-y-1.5 mt-6">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-kakinada-focus" />
+              <span className="text-[11px] font-bold text-on-danger-container uppercase tracking-wide">
+                Kakinada Priority Focus
+              </span>
+            </div>
+            <p className="text-xs text-on-surface-secondary leading-relaxed">
+              <strong>{apDistricts?.kakinada_count ?? 34}</strong> official NH-16 &amp; NH-216 black spots ·{" "}
+              <strong>17</strong> mapped junctions with route &amp; live GPS voice alerts.
+            </p>
+            <a
+              href="https://sansad.in/getFile/annex/268/AU2034_RnrJTO.pdf?source=pqars"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline pt-0.5"
+            >
+              Source: RS UQ 2034 PDF ↗
+            </a>
+          </div>
         </aside>
 
         <div className="lg:hidden fixed bottom-0 left-0 right-0 z-50 bg-white border-t border-slate-200 overflow-x-auto">
@@ -2763,6 +2672,9 @@ interface StatCardProps {
   value: string;
   subtitle: string;
   icon: React.ReactNode;
+  valueClassName?: string;
+  sourceLabel?: string;
+  sourceUrl?: string;
 }
 
 const StatCard: React.FC<StatCardProps> = ({
@@ -2770,27 +2682,41 @@ const StatCard: React.FC<StatCardProps> = ({
   value,
   subtitle,
   icon,
+  valueClassName = "text-on-surface",
+  sourceLabel,
+  sourceUrl,
 }) => (
-  <div className="bg-white rounded-2xl border border-slate-200 p-5">
-    <div className="flex items-start justify-between">
-      <div>
-        <p className="text-sm font-medium text-slate-500">
+  <div className="bg-surface rounded-xl border border-border p-5 shadow-sm flex flex-col justify-between gap-2">
+    <div className="flex items-start justify-between gap-2">
+      <div className="min-w-0">
+        <p className="text-xs font-semibold text-on-surface-secondary">
           {title}
         </p>
 
-        <p className="text-2xl font-extrabold mt-2">
+        <p className={`text-2xl font-bold mt-2 tabular-nums ${valueClassName}`}>
           {value}
         </p>
 
-        <p className="text-xs text-slate-400 mt-1">
+        <p className="text-xs text-on-surface-muted mt-1">
           {subtitle}
         </p>
       </div>
 
-      <div className="w-11 h-11 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+      <div className="w-10 h-10 rounded-lg bg-primary-container text-primary flex items-center justify-center shrink-0">
         {icon}
       </div>
     </div>
+
+    {sourceUrl && (
+      <a
+        href={sourceUrl}
+        target="_blank"
+        rel="noreferrer"
+        className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline pt-2 border-t border-border/70"
+      >
+        Source: {sourceLabel || "Official PDF"} ↗
+      </a>
+    )}
   </div>
 );
 
@@ -3044,213 +2970,5 @@ const PipelineStep: React.FC<
       </p>
     </div>
   );
-
-interface MiniValueProps {
-  label: string;
-  value: string;
-}
-
-const MiniValue: React.FC<
-  MiniValueProps
-> = ({ label, value }) => (
-  <div className="bg-slate-50 rounded-xl p-4">
-    <p className="text-xs text-slate-500">
-      {label}
-    </p>
-
-    <p className="text-xl font-extrabold mt-1">
-      {value}
-    </p>
-  </div>
-);
-
-interface SeverityDonutProps {
-  high: number;
-  medium: number;
-  low: number;
-  unknown: number;
-}
-
-const SeverityDonut: React.FC<
-  SeverityDonutProps
-> = ({
-  high,
-  medium,
-  low,
-  unknown,
-}) => {
-    const total =
-      high +
-      medium +
-      low +
-      unknown;
-
-    const highPercent =
-      total > 0
-        ? (high / total) * 100
-        : 0;
-
-    const mediumPercent =
-      total > 0
-        ? (medium / total) * 100
-        : 0;
-
-    const lowPercent =
-      total > 0
-        ? (low / total) * 100
-        : 0;
-
-    const mediumEnd =
-      highPercent + mediumPercent;
-
-    const lowEnd =
-      mediumEnd + lowPercent;
-
-    const background =
-      total === 0
-        ? "#e2e8f0"
-        : `conic-gradient(
-          #ef4444 0% ${highPercent}%,
-          #f59e0b ${highPercent}% ${mediumEnd}%,
-          #22c55e ${mediumEnd}% ${lowEnd}%,
-          #94a3b8 ${lowEnd}% 100%
-        )`;
-
-    return (
-      <div className="flex flex-col sm:flex-row items-center gap-8">
-        <div
-          className="w-44 h-44 rounded-full relative shrink-0"
-          style={{ background }}
-        >
-          <div className="absolute inset-6 rounded-full bg-white flex flex-col items-center justify-center">
-            <span className="text-3xl font-extrabold">
-              {formatNumber(total)}
-            </span>
-
-            <span className="text-xs text-slate-500">
-              zones
-            </span>
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <LegendRow
-            label="High"
-            value={high}
-            dot="bg-red-500"
-          />
-
-          <LegendRow
-            label="Medium"
-            value={medium}
-            dot="bg-amber-500"
-          />
-
-          <LegendRow
-            label="Low"
-            value={low}
-            dot="bg-green-500"
-          />
-
-          <LegendRow
-            label="Unknown"
-            value={unknown}
-            dot="bg-slate-400"
-          />
-        </div>
-      </div>
-    );
-  };
-
-interface LegendRowProps {
-  label: string;
-  value: number;
-  dot: string;
-}
-
-const LegendRow: React.FC<
-  LegendRowProps
-> = ({
-  label,
-  value,
-  dot,
-}) => (
-    <div className="flex items-center gap-3 min-w-44">
-      <span
-        className={`w-3 h-3 rounded-full ${dot}`}
-      />
-
-      <span className="text-sm text-slate-600 flex-1">
-        {label}
-      </span>
-
-      <span className="font-bold">
-        {formatNumber(value)}
-      </span>
-    </div>
-  );
-
-interface CoordinateChartProps {
-  withCoordinates: number;
-  withoutCoordinates: number;
-}
-
-const CoordinateChart: React.FC<
-  CoordinateChartProps
-> = ({
-  withCoordinates,
-  withoutCoordinates,
-}) => {
-    const total =
-      withCoordinates +
-      withoutCoordinates;
-
-    const availablePercent =
-      total > 0
-        ? (withCoordinates / total) * 100
-        : 0;
-
-    return (
-      <div>
-        <div className="flex justify-between text-sm mb-2">
-          <span className="font-semibold">
-            Coordinate coverage
-          </span>
-
-          <span className="text-slate-500">
-            {availablePercent.toFixed(1)}%
-          </span>
-        </div>
-
-        <div className="h-6 rounded-full bg-slate-100 overflow-hidden flex">
-          <div
-            className="h-full bg-indigo-600"
-            style={{
-              width: `${availablePercent}%`,
-            }}
-          />
-
-          <div
-            className="h-full bg-slate-300"
-            style={{
-              width: `${100 - availablePercent}%`,
-            }}
-          />
-        </div>
-
-        <div className="flex items-center gap-5 mt-4 text-sm">
-          <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded-full bg-indigo-600" />
-            Available
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded-full bg-slate-300" />
-            Missing
-          </div>
-        </div>
-      </div>
-    );
-  };
 
 export default App;

@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS accident_zones (
     district VARCHAR(100) NOT NULL,
     highway VARCHAR(100),
     road_type VARCHAR(100),
-    black_spot_code VARCHAR(100),
+    black_spot_code VARCHAR(100) UNIQUE,
     latitude NUMERIC(10, 7),             -- MUST BE NULLABLE: Do not invent coordinates
     longitude NUMERIC(10, 7),            -- MUST BE NULLABLE: Do not invent coordinates
     accident_count INTEGER,
