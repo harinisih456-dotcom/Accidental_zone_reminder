@@ -490,7 +490,7 @@ export default function AccidentMap({
   const [endSuggestions, setEndSuggestions] = useState<GeocodeResult[]>([]);
   const [searchingField, setSearchingField] = useState<"start" | "end" | null>(null);
   const [pickMode, setPickMode] = useState<"none" | "start" | "end">("none");
-  const [corridorMeters, setCorridorMeters] = useState<number>(1000);
+  const [corridorMeters, setCorridorMeters] = useState<number>(2000);
   const [locatingGps, setLocatingGps] = useState(false);
 
   // Computed route state
@@ -1136,6 +1136,8 @@ export default function AccidentMap({
                   <option value={2000}>2 km buffer</option>
                   <option value={5000}>5 km buffer</option>
                   <option value={10000}>10 km buffer</option>
+                  <option value={15000}>15 km buffer</option>
+                  <option value={25000}>25 km buffer</option>
                 </select>
 
                 <button
@@ -1221,13 +1223,45 @@ export default function AccidentMap({
 
               <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-100">
                 {activeTab === "hazards" ? (
-                  routeData.nearby_zones.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-slate-500">
-                      No mapped accident spots fall within{" "}
-                      {formatDistance(corridorMeters)} of this route. Try widening the buffer (up to
-                      10 km) or checking a highway corridor preset.
-                    </div>
-                  ) : (
+                  <>
+                    {routeData.distance_meters > 100000 && corridorMeters < 10000 && (
+                      <div className="px-3.5 py-2.5 bg-amber-50/90 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
+                        <span>
+                          Long route ({formatDistance(routeData.distance_meters)}): widen buffer to include town-center spots along bypasses.
+                        </span>
+                        <div className="flex gap-1.5">
+                          {corridorMeters < 5000 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCorridorMeters(5000);
+                                if (startPoint && endPoint) handleComputeRoute(startPoint, endPoint, false, 5000);
+                              }}
+                              className="px-2 py-0.5 rounded bg-amber-200 hover:bg-amber-300 font-bold text-amber-950"
+                            >
+                              5 km
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCorridorMeters(10000);
+                              if (startPoint && endPoint) handleComputeRoute(startPoint, endPoint, false, 10000);
+                            }}
+                            className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 font-bold text-white"
+                          >
+                            10 km
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {routeData.nearby_zones.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No mapped accident spots fall within{" "}
+                        {formatDistance(corridorMeters)} of this route. Try widening the buffer (up to
+                        25 km) or checking a highway corridor preset.
+                      </div>
+                    ) : (
                     routeData.nearby_zones.map((hz, idx) => (
                       <button
                         key={String(hz.id || hz.black_spot_code)}
@@ -1276,7 +1310,8 @@ export default function AccidentMap({
                         <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
                       </button>
                     ))
-                  )
+                    )}
+                  </>
                 ) : (
                   routeData.steps.map((step, idx) => {
                     const isCurrent = activeNavStep?.index === idx;
@@ -1581,7 +1616,7 @@ export default function AccidentMap({
                 onWheel={(e) => e.stopPropagation()}
                 onMouseDown={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
-                className="absolute bottom-3 left-3 z-[1000] w-[min(360px,calc(100%-24px))] bg-surface/95 backdrop-blur-md rounded-xl border border-border shadow-2xl overflow-hidden"
+                className="absolute bottom-20 lg:bottom-3 left-3 z-[1000] w-[min(360px,calc(100%-24px))] bg-surface/95 backdrop-blur-md rounded-xl border border-border shadow-2xl overflow-hidden"
               >
                 <div className="bg-surface-low border-b border-border px-3.5 py-2.5 flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-1">
@@ -1991,48 +2026,6 @@ export default function AccidentMap({
                       <Tooltip direction="top" offset={[0, -14]} opacity={0.95} interactive={false}>
                         {hz.name} · {Math.round(hz.distance_from_route_m)} m off route
                       </Tooltip>
-                      <Popup>
-                        <div className="text-xs space-y-1.5 min-w-[230px]">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold text-[10px]">
-                              IN YOUR WAY · #{idx + 1}
-                            </span>
-                            <span className="text-[10px] font-semibold text-slate-500">
-                              {Math.round(hz.distance_from_route_m)} m off route
-                            </span>
-                          </div>
-                          <h4 className="font-bold text-sm text-red-700">{hz.name}</h4>
-                          <p>
-                            <strong>Location:</strong> {hz.district}, {hz.state}
-                          </p>
-                          <p>
-                            <strong>Road:</strong> {hz.highway || hz.road_type}
-                          </p>
-                          {formatCounts(hz.accident_count, hz.fatalities) && (
-                            <p>
-                              <strong>Recorded:</strong> {formatCounts(hz.accident_count, hz.fatalities)}
-                            </p>
-                          )}
-                          {hz.black_spot_code && (
-                            <p>
-                              <strong>ID:</strong> <span className="font-mono">{hz.black_spot_code}</span>
-                            </p>
-                          )}
-                          <p>
-                            <strong>Along route:</strong> {formatDistance(hz.route_offset_m)} from Start
-                          </p>
-                          {hz.source_url && (
-                            <a
-                              href={hz.source_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-block font-semibold text-primary hover:underline pt-0.5"
-                            >
-                              Open {getSourceShortLabel(hz.source, hz.source_url)} ↗
-                            </a>
-                          )}
-                        </div>
-                      </Popup>
                     </Marker>
                   </div>
                 );
@@ -2064,53 +2057,6 @@ export default function AccidentMap({
                       <Tooltip direction="top" offset={[0, -8]} opacity={0.95} interactive={false}>
                         {zone.name} · {zone.district}
                       </Tooltip>
-                      <Popup>
-                        <div className="text-xs space-y-1.5 min-w-[230px]">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                              zone.source === "NHAI_AWARDED_BLACKSPOT_PDF_2025_2026"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : zone.source === "MORTH_ANDHRA_PRADESH_BLACK_SPOTS_PDF"
-                                  ? "bg-amber-100 text-amber-800"
-                                  : isKakinada
-                                    ? "bg-rose-100 text-rose-800"
-                                    : "bg-red-100 text-red-800"
-                            }`}
-                          >
-                            {getSourceShortLabel(zone.source, zone.source_url)}
-                          </span>
-                          <h4 className="font-bold text-sm text-red-700">{zone.name}</h4>
-                          <p>
-                            <strong>Location:</strong> {zone.district}, {zone.state}
-                          </p>
-                          {(zone.highway || zone.road_type) && (
-                            <p>
-                              <strong>Road:</strong> {zone.highway || zone.road_type}
-                            </p>
-                          )}
-                          {formatCounts(zone.accident_count, zone.fatalities) && (
-                            <p>
-                              <strong>Recorded:</strong>{" "}
-                              {formatCounts(zone.accident_count, zone.fatalities)}
-                            </p>
-                          )}
-                          {zone.black_spot_code && (
-                            <p>
-                              <strong>ID:</strong> <span className="font-mono">{zone.black_spot_code}</span>
-                            </p>
-                          )}
-                          {zone.source_url && (
-                            <a
-                              href={zone.source_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-block font-semibold text-primary hover:underline pt-0.5"
-                            >
-                              Open {getSourceShortLabel(zone.source, zone.source_url)} ↗
-                            </a>
-                          )}
-                        </div>
-                      </Popup>
                     </Marker>
                   );
                 })}

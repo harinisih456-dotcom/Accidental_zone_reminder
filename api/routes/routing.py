@@ -10,6 +10,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+import numpy as np
 from fastapi import APIRouter, HTTPException, Query, status
 
 from api.database.supabase import get_supabase_client, is_supabase_configured
@@ -248,7 +249,7 @@ async def compute_route_with_hazards(
     start_lon: float = Query(..., ge=-180.0, le=180.0),
     end_lat: float = Query(..., ge=-90.0, le=90.0),
     end_lon: float = Query(..., ge=-180.0, le=180.0),
-    corridor_meters: float = Query(1000.0, ge=100.0, le=10000.0),
+    corridor_meters: float = Query(2000.0, ge=100.0, le=25000.0),
 ):
     route_params = {
         "overview": "full",
@@ -321,12 +322,31 @@ async def compute_route_with_hazards(
                 "location": [float(loc[1]), float(loc[0])],
             })
 
-    # Pre-filter bounding box before exact point-to-segment distances
-    lats = [p[0] for p in route_points]
-    lons = [p[1] for p in route_points]
-    deg_pad = (corridor_meters / 111320.0) + 0.02
-    min_lat, max_lat = min(lats) - deg_pad, max(lats) + deg_pad
-    min_lon, max_lon = min(lons) - deg_pad, max(lons) + deg_pad
+    # Vectorized point-to-segment distance using NumPy so even 3,000 km / 50,000-vertex
+    # cross-India OSRM routes finish in milliseconds instead of timing out.
+    pts_arr = np.asarray(route_points, dtype=np.float64)
+    a_lat = pts_arr[:-1, 0]
+    a_lon = pts_arr[:-1, 1]
+    b_lat = pts_arr[1:, 0]
+    b_lon = pts_arr[1:, 1]
+    cum_arr = np.asarray(cumulative_m, dtype=np.float64)
+    seg_lens = cum_arr[1:] - cum_arr[:-1]
+
+    cos_lat = np.maximum(1e-6, np.cos(np.radians((a_lat + b_lat) * 0.5)))
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = m_per_deg_lat * cos_lat
+    bx = (b_lon - a_lon) * m_per_deg_lon
+    by = (b_lat - a_lat) * m_per_deg_lat
+    ab2 = bx * bx + by * by
+    ab2_valid = ab2 > 1e-9
+    ab2_safe = np.where(ab2_valid, ab2, 1.0)
+
+    # Pre-filter bounding box before exact distance checks
+    deg_pad = (corridor_meters / m_per_deg_lat) + 0.02
+    min_lat = float(np.min(pts_arr[:, 0])) - deg_pad
+    max_lat = float(np.max(pts_arr[:, 0])) + deg_pad
+    min_lon = float(np.min(pts_arr[:, 1])) - deg_pad
+    max_lon = float(np.max(pts_arr[:, 1])) + deg_pad
 
     mapped_zones = _get_mapped_zones()
     nearby_zones: List[Dict[str, Any]] = []
@@ -337,28 +357,26 @@ async def compute_route_with_hazards(
         if not (min_lat <= z_lat <= max_lat and min_lon <= z_lon <= max_lon):
             continue
 
-        best_dist = float("inf")
-        best_point = route_points[0]
-        best_offset_m = 0.0
+        px = (z_lon - a_lon) * m_per_deg_lon
+        py = (z_lat - a_lat) * m_per_deg_lat
+        t = np.where(ab2_valid, np.clip((px * bx + py * by) / ab2_safe, 0.0, 1.0), 0.0)
+        dx = px - t * bx
+        dy = py - t * by
+        d2 = dx * dx + dy * dy
+        best_i = int(np.argmin(d2))
 
-        for i in range(len(route_points) - 1):
-            a_lat, a_lon = route_points[i]
-            b_lat, b_lon = route_points[i + 1]
-            dist, c_lat, c_lon, t = _point_to_segment_distance_meters(
-                z_lat, z_lon, a_lat, a_lon, b_lat, b_lon
-            )
-            if dist < best_dist:
-                best_dist = dist
-                best_point = [round(c_lat, 6), round(c_lon, 6)]
-                seg_len = cumulative_m[i + 1] - cumulative_m[i]
-                best_offset_m = cumulative_m[i] + t * seg_len
+        best_t = float(t[best_i])
+        c_lat = float(a_lat[best_i] + best_t * (b_lat[best_i] - a_lat[best_i]))
+        c_lon = float(a_lon[best_i] + best_t * (b_lon[best_i] - a_lon[best_i]))
+        best_dist = _haversine_meters(z_lat, z_lon, c_lat, c_lon)
 
         if best_dist <= corridor_meters:
+            best_offset_m = float(cum_arr[best_i] + best_t * seg_lens[best_i])
             nearby_zones.append({
                 **zone,
                 "distance_from_route_m": round(best_dist, 1),
                 "route_offset_m": round(best_offset_m, 1),
-                "nearest_route_point": best_point,
+                "nearest_route_point": [round(c_lat, 6), round(c_lon, 6)],
             })
 
     nearby_zones.sort(key=lambda z: (z["route_offset_m"], z["distance_from_route_m"]))
